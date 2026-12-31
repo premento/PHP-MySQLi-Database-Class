@@ -2,6 +2,71 @@
 
 ## Unreleased
 
+### Security
+
+A security audit found several ways for ordinary request data to change the SQL that is
+run. They are closed below. **The first five change behaviour that existing code may rely
+on; read them before upgrading.**
+
+* **`where()` / `having()` no longer read `Array (operator => value)` by default.**
+  `?token[<>]=x` reaches PHP as `array('<>' => 'x')`, so `where('token', $_GET['token'])`
+  let a visitor replace `=` with any operator, or with arbitrary SQL. A string keyed array
+  now throws. Use the third argument (`where('id', 50, '>=')`), or set
+  `$db->allowOperatorInValue = true` to get the old form back for values you build
+  yourself.
+* **Comparison operators are checked against a fixed list**, wherever they come from
+  (`where()`, `having()`, `joinWhere()`, or an array key with the option above). The
+  AND / OR argument is validated as well.
+* **`'DBNULL'` is an ordinary string.** It used to mean "no value was passed", so sending
+  it as a value removed the comparison and left `WHERE column`. The marker is now an
+  internal object. Omit the argument for raw conditions; wrappers that forwarded the old
+  default should pass `MysqliDb::noValue()`.
+* **A plain array is never SQL.** `func()`, `now()`, `inc()`, `dec()` and `not()` return a
+  `MysqliDbExpression` object instead of `array('[F]' => ...)` and friends, and
+  `insert()` / `update()` throw for any array value. A decoded JSON body could contain
+  those marker arrays. Code that built them by hand must call the helpers.
+* **`orderBy()` and `groupBy()` accept only column names as strings** (plus `RAND ()`).
+  The old character filter was a mistyped range that removed nothing but `{|}~`, so a
+  sort parameter could carry a subquery. Pass expressions as
+  `$db->orderBy($db->func('LENGTH(name)'))`. Invalid input throws instead of being
+  silently rewritten.
+* An array value that would bind to nothing (`where('id', Array())`, or a list given to a
+  condition without `?`) throws instead of producing `WHERE id`. `IN` needs at least one
+  value and `BETWEEN` exactly two.
+* Column names in `insert()`, `update()` and `onDuplicate()` (including its
+  `$lastInsertId` argument) are quoted as identifiers with backticks doubled. The SQL for
+  `inc()`, `dec()` and `not()` now quotes the column too (`` `n` = `n`+1 ``).
+* `loadData()`, `loadXml()` and `lock()` quote their table names. The previous check
+  rejected backticks but emitted the name unquoted. `lock()` refuses anything that is not
+  `name` or `name [AS] alias`.
+* A query that fails while it is being built is dropped as a whole, so its conditions
+  cannot attach themselves to the next query on the same object.
+* `dbObject` `$hidden` fields are left out of `toArray()`, `toJson()`, `json_encode()`,
+  string casts and `JsonBuilder()` results. `dbObject` now implements `JsonSerializable`,
+  so `json_encode($model)` returns the row rather than the object's public properties, and
+  related models inside `toArray()` are converted to arrays as well.
+* `dbObject` validation fails with "invalid value" for an array or foreign object in a
+  plain column. Arrays used to skip validation.
+* `dbObject::table()` only instantiates `dbObject` subclasses.
+* `serialize()` leaves out mysqli handles and passwords; `var_dump()` / `print_r()` mask
+  the password; the constructor's `$password` is a `#[SensitiveParameter]`. `copy()` still
+  produces a working copy.
+* The exception for a statement that cannot be prepared no longer includes the SQL text
+  unless `$db->includeQueryInErrors` is set. The statement is available from
+  `getLastQuery()`.
+* `autoReconnect` no longer reconnects while a transaction or `LOCK TABLES` is open. It
+  throws with code 2006, because carrying on would commit the rest of the transaction
+  statement by statement on the new connection.
+* `rawQuery()` prefixes every table of a comma separated list (`FROM a, b`), and throws
+  if the query cannot be scanned instead of running it unprefixed.
+* `getLastQuery()` escapes the values it writes into the statement.
+* The default connection charset is `utf8mb4` (was `utf8`), and a charset the server
+  refuses raises an exception.
+* `examples/index.php` stores passwords with `password_hash()`, deletes through a POST
+  form, and no longer puts the CSRF token in a URL.
+
+### Correctness
+
 A correctness pass over `MysqliDb` and `dbObject`, plus a real test suite.
 
 ### Behaviour changes worth knowing about
@@ -20,8 +85,7 @@ These are fixes, but they change what existing code sees. Read them before upgra
 * **`getLastError()` / `getLastErrno()` are cleared when a new query starts.** Code that
   read them after an unrelated later query will now see an empty error instead of the old
   one.
-* **`orHaving()` signature now matches `having()`**: `orHaving($prop, $value = 'DBNULL',
-  $operator = '=')`. Calls that relied on the old `null` defaults produced invalid SQL and
+* **`orHaving()` signature now matches `having()`**: `orHaving($prop, $value, $operator = '=')`. Calls that relied on the old `null` defaults produced invalid SQL and
   could not have been working.
 * **`setLockMethod()` rejects anything other than `READ`/`WRITE`.** It previously accepted
   every non-empty string because of a `case "READ" || "WRITE":` bug.
@@ -45,8 +109,8 @@ These are fixes, but they change what existing code sees. Read them before upgra
 * `delete()` interpolated `$this->_stmtError` into its failure message before assigning it,
   and skipped `reset()` when throwing, leaking the failed query's `WHERE` clause into the
   next query on the same instance.
-* `where('id', Array('>=' => 50))` and the other documented operator-as-key forms bound
-  their value but emitted no operator or placeholder.
+* `where('id', Array('>=' => 50))` and the other operator-as-key forms bound their value
+  but emitted no operator or placeholder. (The form is now opt-in, see Security above.)
 * A subquery used with `IN` was wrapped in a second pair of parentheses, making MySQL
   evaluate it as a scalar subquery and fail with "Subquery returns more than 1 row" as soon
   as it matched more than one row. `EXISTS` had the same problem plus a stray trailing

@@ -1,4 +1,5 @@
 <?php
+
 /**
  * Mysqli Model wrapper
  *
@@ -7,8 +8,8 @@
  * @author    Alexander V. Butenko <a.butenka@gmail.com>
  * @copyright Copyright (c) 2015-2017
  * @license   http://opensource.org/licenses/gpl-3.0.html GNU Public License
- * @link      http://github.com/joshcam/PHP-MySQLi-Database-Class
- * @version   2.10.0
+ * @link      http://github.com/premento/PHP-MySQLi-Database-Class
+ * @version   5.0.0
  *
  * @method int count ()
  * @method dbObject ArrayBuilder()
@@ -38,7 +39,8 @@
  * @method string getLastError()
  * @method string getLastQuery()
  */
-class dbObject {
+class dbObject implements JsonSerializable
+{
     /**
      * Working instance of MysqliDb created earlier
      *
@@ -76,7 +78,7 @@ class dbObject {
      *
      * @var string
      */
-    private $_with = Array();
+    private $_with = array();
     /**
      * Per page limit for pagination
      *
@@ -93,7 +95,7 @@ class dbObject {
      * Variable which holds an amount of returned rows during paginate queries
      * @var string
      */
-    public static $totalCount = 0;	
+    public static $totalCount = 0;
     /**
      * An array that holds insert/update/select errors
      *
@@ -113,9 +115,9 @@ class dbObject {
      */
     protected $dbTable;
 
-	/**
-	 * @var array name of the fields that will be skipped during validation, preparing & saving
-	 */
+    /**
+     * @var array name of the fields that will be skipped during validation, preparing & saving
+     */
     protected $toSkip = array();
 
     /**
@@ -135,6 +137,10 @@ class dbObject {
 
     /**
      * Column names that must not be readable or writable through the -> operator.
+     *
+     * They are also left out of toArray(), toJson(), json_encode(), string casts and
+     * JsonBuilder() results, so a model cannot leak them by being serialised. Server side
+     * code that needs the value (to verify a password, say) reads $model->data['column'].
      *
      * @var array
      */
@@ -166,15 +172,16 @@ class dbObject {
      *
      * @throws Exception when no MysqliDb instance has been created yet
      */
-    public function __construct ($data = null) {
+    public function __construct($data = null)
+    {
         $this->db = MysqliDb::getInstance();
 
         if (!$this->db instanceof MysqliDb) {
             throw new Exception('dbObject requires a MysqliDb instance. Create one before instantiating models.');
         }
 
-        if (empty ($this->dbTable))
-            $this->dbTable = get_class ($this);
+        if (empty($this->dbTable))
+            $this->dbTable = get_class($this);
 
         if ($data)
             $this->data = $data;
@@ -185,8 +192,9 @@ class dbObject {
      *
      * @return mixed
      */
-    public function __set ($name, $value) {
-        if (in_array ($name, (array) $this->hidden, true))
+    public function __set($name, $value)
+    {
+        if (in_array($name, (array) $this->hidden, true))
             return;
 
         $this->data[$name] = $value;
@@ -199,27 +207,28 @@ class dbObject {
      *
      * @return mixed
      */
-    public function __get ($name) {
-        if (in_array ($name, (array) $this->hidden, true))
+    public function __get($name)
+    {
+        if (in_array($name, (array) $this->hidden, true))
             return null;
 
-        if (isset ($this->data[$name]) && $this->data[$name] instanceof dbObject)
+        if (isset($this->data[$name]) && $this->data[$name] instanceof dbObject)
             return $this->data[$name];
 
-        if (isset ($this->relations[$name])) {
-            $relationType = strtolower ($this->relations[$name][0]);
+        if (isset($this->relations[$name])) {
+            $relationType = strtolower($this->relations[$name][0]);
             $modelName = $this->relations[$name][1];
             switch ($relationType) {
                 case 'hasone':
-                    $key = isset ($this->relations[$name][2]) ? $this->relations[$name][2] : $name;
-                    if (!array_key_exists ($key, $this->data))
+                    $key = isset($this->relations[$name][2]) ? $this->relations[$name][2] : $name;
+                    if (!array_key_exists($key, $this->data))
                         return null;
                     $obj = new $modelName;
                     $obj->returnType = $this->returnType;
                     return $this->data[$name] = $obj->byId($this->data[$key]);
                 case 'hasmany':
                     $key = $this->relations[$name][2];
-                    if (!array_key_exists ($this->primaryKey, $this->data))
+                    if (!array_key_exists($this->primaryKey, $this->data))
                         return null;
                     $obj = new $modelName;
                     $obj->returnType = $this->returnType;
@@ -229,24 +238,29 @@ class dbObject {
             }
         }
 
-        if (isset ($this->data[$name]))
+        if (isset($this->data[$name]))
             return $this->data[$name];
 
-        if (property_exists ($this->db, $name))
+        if (property_exists($this->db, $name))
             return $this->db->$name;
 
         return null;
     }
 
-    public function __isset ($name) {
-        if (isset ($this->data[$name]))
+    public function __isset($name)
+    {
+        if (in_array($name, (array) $this->hidden, true))
+            return false;
+
+        if (isset($this->data[$name]))
             return true;
 
-        return property_exists ($this->db, $name) && isset ($this->db->$name);
+        return property_exists($this->db, $name) && isset($this->db->$name);
     }
 
-    public function __unset ($name) {
-        unset ($this->data[$name]);
+    public function __unset($name)
+    {
+        unset($this->data[$name]);
     }
 
     /**
@@ -254,7 +268,8 @@ class dbObject {
      *
      * @return dbObject
      */
-    private function JsonBuilder () {
+    private function JsonBuilder()
+    {
         $this->returnType = 'Json';
         return $this;
     }
@@ -264,7 +279,8 @@ class dbObject {
      *
      * @return dbObject
      */
-    private function ArrayBuilder () {
+    private function ArrayBuilder()
+    {
         $this->returnType = 'Array';
         return $this;
     }
@@ -275,7 +291,8 @@ class dbObject {
      *
      * @return dbObject
      */
-    private function ObjectBuilder () {
+    private function ObjectBuilder()
+    {
         $this->returnType = 'Object';
         return $this;
     }
@@ -286,67 +303,75 @@ class dbObject {
      * @param string tableName Table name
      * @return dbObject
      */
-    public static function table ($tableName) {
-        $tableName = preg_replace ("/[^-a-z0-9_]+/i",'', $tableName);
+    public static function table($tableName)
+    {
+        $tableName = preg_replace("/[^-a-z0-9_]+/i", '', $tableName);
 
         // The name becomes a class name, so it has to be a valid PHP identifier. The
         // filter above still allows a leading digit or hyphen, which would make the
         // generated class definition a parse error.
-        if (!preg_match ('/^[A-Za-z_][A-Za-z0-9_]*$/', $tableName))
-            throw new Exception ("Invalid table name for a virtual model: " . $tableName);
+        if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $tableName))
+            throw new Exception("Invalid table name for a virtual model: " . $tableName);
 
-        if (!class_exists ($tableName))
-            eval ("class $tableName extends dbObject {}");
+        if (!class_exists($tableName))
+            eval("class $tableName extends dbObject {}");
 
-        return new $tableName ();
+        // class_exists() is also true for every unrelated class that happens to be
+        // loaded (or autoloadable). Only a model may be instantiated from a table name.
+        if (!is_subclass_of($tableName, 'dbObject'))
+            throw new Exception("Invalid table name for a virtual model: " . $tableName);
+
+        return new $tableName();
     }
     /**
      * @return mixed insert id or false in case of failure
      */
-    public function insert () {
-        if (!empty ($this->timestamps) && in_array ("createdAt", $this->timestamps))
+    public function insert()
+    {
+        if (!empty($this->timestamps) && in_array("createdAt", $this->timestamps))
             $this->createdAt = date("Y-m-d H:i:s");
-        $sqlData = $this->prepareData ();
-        if (!$this->validate ($sqlData))
+        $sqlData = $this->prepareData();
+        if (!$this->validate($sqlData))
             return false;
 
-        $id = $this->db->insert ($this->dbTable, $sqlData);
-        if (!empty ($this->primaryKey) && empty ($this->data[$this->primaryKey]))
+        $id = $this->db->insert($this->dbTable, $sqlData);
+        if (!empty($this->primaryKey) && empty($this->data[$this->primaryKey]))
             $this->data[$this->primaryKey] = $id;
         $this->isNew = false;
-	    $this->toSkip = array();
+        $this->toSkip = array();
         return $id;
     }
 
     /**
      * @param array $data Optional update data to apply to the object
      */
-    public function update ($data = null) {
-        if (empty ($this->dbFields))
+    public function update($data = null)
+    {
+        if (empty($this->dbFields))
             return false;
 
-        if (empty ($this->data[$this->primaryKey]))
+        if (empty($this->data[$this->primaryKey]))
             return false;
 
         if ($data) {
             foreach ($data as $k => $v) {
-	            if (in_array($k, $this->toSkip))
-		            continue;
+                if (in_array($k, $this->toSkip))
+                    continue;
 
-	            $this->$k = $v;
+                $this->$k = $v;
             }
         }
 
-        if (!empty ($this->timestamps) && in_array ("updatedAt", $this->timestamps))
+        if (!empty($this->timestamps) && in_array("updatedAt", $this->timestamps))
             $this->updatedAt = date("Y-m-d H:i:s");
 
-        $sqlData = $this->prepareData ();
-        if (!$this->validate ($sqlData))
+        $sqlData = $this->prepareData();
+        if (!$this->validate($sqlData))
             return false;
-        
-        $this->db->where ($this->primaryKey, $this->data[$this->primaryKey]);
-	    $res = $this->db->update ($this->dbTable, $sqlData);
-	    $this->toSkip = array();
+
+        $this->db->where($this->primaryKey, $this->data[$this->primaryKey]);
+        $res = $this->db->update($this->dbTable, $sqlData);
+        $this->toSkip = array();
         return $res;
     }
 
@@ -355,10 +380,11 @@ class dbObject {
      *
      * @return mixed insert id or false in case of failure
      */
-    public function save ($data = null) {
+    public function save($data = null)
+    {
         if ($this->isNew)
             return $this->insert();
-        return $this->update ($data);
+        return $this->update($data);
     }
 
     /**
@@ -366,32 +392,34 @@ class dbObject {
      *
      * @return boolean Indicates success. 0 or 1.
      */
-    public function delete () {
-        if (empty ($this->data[$this->primaryKey]))
+    public function delete()
+    {
+        if (empty($this->data[$this->primaryKey]))
             return false;
 
-        $this->db->where ($this->primaryKey, $this->data[$this->primaryKey]);
-        $res = $this->db->delete ($this->dbTable);
+        $this->db->where($this->primaryKey, $this->data[$this->primaryKey]);
+        $res = $this->db->delete($this->dbTable);
         $this->toSkip = array();
         return $res;
     }
 
-	/**
-	 * chained method that append a field or fields to skipping
-	 * @param mixed|array|false $field field name; array of names; empty skipping if false
-	 * @return $this
-	 */
-    public function skip($field){
-	    if(is_array($field)) {
-		    foreach ($field as $f) {
-			    $this->toSkip[] = $f;
-		    }
-	    } else if($field === false) {
-	    	$this->toSkip = array();
-	    } else{
-	    	$this->toSkip[] = $field;
-	    }
-	    return $this;
+    /**
+     * chained method that append a field or fields to skipping
+     * @param mixed|array|false $field field name; array of names; empty skipping if false
+     * @return $this
+     */
+    public function skip($field)
+    {
+        if (is_array($field)) {
+            foreach ($field as $f) {
+                $this->toSkip[] = $f;
+            }
+        } else if ($field === false) {
+            $this->toSkip = array();
+        } else {
+            $this->toSkip[] = $field;
+        }
+        return $this;
     }
 
     /**
@@ -403,9 +431,10 @@ class dbObject {
      *
      * @return dbObject|array
      */
-    private function byId ($id, $fields = null) {
-        $this->db->where (MysqliDb::$prefix . $this->dbTable . '.' . $this->primaryKey, $id);
-        return $this->getOne ($fields);
+    private function byId($id, $fields = null)
+    {
+        $this->db->where(MysqliDb::$prefix . $this->dbTable . '.' . $this->primaryKey, $id);
+        return $this->getOne($fields);
     }
 
     /**
@@ -416,26 +445,27 @@ class dbObject {
      *
      * @return dbObject
      */
-    protected function getOne ($fields = null) {
-        $this->processHasOneWith ();
-        $results = $this->db->ArrayBuilder()->getOne ($this->dbTable, $fields);
+    protected function getOne($fields = null)
+    {
+        $this->processHasOneWith();
+        $results = $this->db->ArrayBuilder()->getOne($this->dbTable, $fields);
         if ($this->db->count == 0)
             return null;
 
-        $this->processArrays ($results);
+        $this->processArrays($results);
         $this->data = $results;
-        $this->processAllWith ($results);
+        $this->processAllWith($results);
         if ($this->returnType == 'Json')
-            return json_encode ($results);
+            return json_encode($this->withoutHidden($results));
         if ($this->returnType == 'Array')
             return $results;
 
-        $item = new static ($results);
+        $item = new static($results);
         $item->isNew = false;
 
         return $item;
     }
-	
+
     /**
      * A convenient SELECT COLUMN function to get a single column value from model object
      *
@@ -445,8 +475,9 @@ class dbObject {
      * @return mixed Contains the value of a returned column / array of values
      * @throws Exception
      */
-    protected function getValue ($column, $limit = 1) {
-        $res = $this->db->ArrayBuilder()->getValue ($this->dbTable, $column, $limit);
+    protected function getValue($column, $limit = 1)
+    {
+        $res = $this->db->ArrayBuilder()->getValue($this->dbTable, $column, $limit);
         if (!$res)
             return null;
         return $res;
@@ -459,10 +490,11 @@ class dbObject {
      * @return bool
      * @throws Exception
      */
-    protected function has() {
+    protected function has()
+    {
         return $this->db->has($this->dbTable);
     }
-	
+
     /**
      * Fetch all objects
      *
@@ -473,32 +505,33 @@ class dbObject {
      *
      * @return array Array of dbObjects
      */
-    protected function get ($limit = null, $fields = null) {
-        $objects = Array ();
-        $this->processHasOneWith ();
-        $results = $this->db->ArrayBuilder()->get ($this->dbTable, $limit, $fields);
+    protected function get($limit = null, $fields = null)
+    {
+        $objects = array();
+        $this->processHasOneWith();
+        $results = $this->db->ArrayBuilder()->get($this->dbTable, $limit, $fields);
         if ($this->db->count == 0)
             return null;
 
         foreach ($results as $k => &$r) {
-            $this->processArrays ($r);
+            $this->processArrays($r);
             $this->data = $r;
-            $this->processAllWith ($r, false);
+            $this->processAllWith($r, false);
             if ($this->returnType == 'Object') {
-                $item = new static ($r);
+                $item = new static($r);
                 $item->isNew = false;
                 $objects[$k] = $item;
             }
         }
         // Break the loop's reference so a later write cannot clobber the last row.
-        unset ($r);
+        unset($r);
 
-        $this->_with = Array();
+        $this->_with = array();
         if ($this->returnType == 'Object')
             return $objects;
 
         if ($this->returnType == 'Json')
-            return json_encode ($results);
+            return json_encode(array_map(array($this, 'withoutHidden'), $results));
 
         return $results;
     }
@@ -511,11 +544,12 @@ class dbObject {
      *
      * @return dbObject
      */
-    private function with ($objectName) {
-        if (!isset ($this->relations[$objectName]))
-            throw new Exception ("No relation with name " . $objectName . " found");
+    private function with($objectName)
+    {
+        if (!isset($this->relations[$objectName]))
+            throw new Exception("No relation with name " . $objectName . " found");
 
-        $this->_with[MysqliDb::$prefix.$objectName] = $this->relations[$objectName];
+        $this->_with[MysqliDb::$prefix . $objectName] = $this->relations[$objectName];
 
         return $this;
     }
@@ -531,20 +565,21 @@ class dbObject {
      *
      * @return dbObject
      */
-    private function join ($objectName, $key = null, $joinType = 'LEFT', $primaryKey = null) {
+    private function join($objectName, $key = null, $joinType = 'LEFT', $primaryKey = null)
+    {
         $joinObj = new $objectName;
         if (!$key)
             $key = $objectName . "id";
 
         if (!$primaryKey)
             $primaryKey = MysqliDb::$prefix . $joinObj->dbTable . "." . $joinObj->primaryKey;
-		
-        if (!strchr ($key, '.'))
+
+        if (!strchr($key, '.'))
             $joinStr = MysqliDb::$prefix . $this->dbTable . ".{$key} = " . $primaryKey;
         else
             $joinStr = MysqliDb::$prefix . "{$key} = " . $primaryKey;
 
-        $this->db->join ($joinObj->dbTable, $joinStr, $joinType);
+        $this->db->join($joinObj->dbTable, $joinStr, $joinType);
         return $this;
     }
 
@@ -553,8 +588,9 @@ class dbObject {
      *
      * @return int
      */
-    protected function count () {
-        $res = $this->db->ArrayBuilder()->getValue ($this->dbTable, "count(*)");
+    protected function count()
+    {
+        $res = $this->db->ArrayBuilder()->getValue($this->dbTable, "count(*)");
         if (!$res)
             return 0;
         return $res;
@@ -568,34 +604,35 @@ class dbObject {
      * @param array|string $fields Array or coma separated list of fields to fetch
      * @return array
      */
-    private function paginate ($page, $fields = null) {
+    private function paginate($page, $fields = null)
+    {
         $this->db->pageLimit = self::$pageLimit;
-        $objects = Array ();
-        $this->processHasOneWith ();	    
-        $res = $this->db->paginate ($this->dbTable, $page, $fields);
+        $objects = array();
+        $this->processHasOneWith();
+        $res = $this->db->paginate($this->dbTable, $page, $fields);
         self::$totalPages = $this->db->totalPages;
-	self::$totalCount = $this->db->totalCount;
-	if ($this->db->count == 0) return null;
-	    
+        self::$totalCount = $this->db->totalCount;
+        if ($this->db->count == 0) return null;
+
         foreach ($res as $k => &$r) {
-            $this->processArrays ($r);
+            $this->processArrays($r);
             $this->data = $r;
-            $this->processAllWith ($r, false);
+            $this->processAllWith($r, false);
             if ($this->returnType == 'Object') {
-                $item = new static ($r);
+                $item = new static($r);
                 $item->isNew = false;
                 $objects[$k] = $item;
             }
         }
         // Break the loop's reference so a later write cannot clobber the last row.
-        unset ($r);
+        unset($r);
 
-        $this->_with = Array();
+        $this->_with = array();
         if ($this->returnType == 'Object')
             return $objects;
 
         if ($this->returnType == 'Json')
-            return json_encode ($res);
+            return json_encode(array_map(array($this, 'withoutHidden'), $res));
 
         return $res;
     }
@@ -610,11 +647,12 @@ class dbObject {
      *
      * @return mixed
      */
-    public function __call ($method, $arg) {
-        if (method_exists ($this, $method))
-            return call_user_func_array (array ($this, $method), $arg);
+    public function __call($method, $arg)
+    {
+        if (method_exists($this, $method))
+            return call_user_func_array(array($this, $method), $arg);
 
-        $result = call_user_func_array (array ($this->db, $method), $arg);
+        $result = call_user_func_array(array($this->db, $method), $arg);
 
         // MysqliDb returns itself from its chainable builder methods (where, orderBy,
         // ...), and nothing at all from a few others. Keep the model fluent in those
@@ -636,10 +674,11 @@ class dbObject {
      *
      * @return mixed
      */
-    public static function __callStatic ($method, $arg) {
+    public static function __callStatic($method, $arg)
+    {
         $obj = new static;
-        $result = call_user_func_array (array ($obj, $method), $arg);
-        if (method_exists ($obj, $method))
+        $result = call_user_func_array(array($obj, $method), $arg);
+        if (method_exists($obj, $method))
             return $result;
         return $obj;
     }
@@ -649,18 +688,55 @@ class dbObject {
      *
      * @return array Converted data
      */
-    public function toArray () {
+    public function toArray()
+    {
         $data = (array) $this->data;
-        $this->processAllWith ($data);
+        $this->processAllWith($data);
         foreach ($data as &$d) {
-            if ($d instanceof dbObject)
-                $d = $d->data;
+            if ($d instanceof dbObject) {
+                $d = $d->toArray();
+            } else if (is_array($d)) {
+                // hasMany: a list of related models
+                foreach ($d as $k => $item) {
+                    if ($item instanceof dbObject)
+                        $d[$k] = $item->toArray();
+                }
+            }
         }
         // Break the reference the loop leaves behind, otherwise the next write to $d
         // (or a later foreach reusing the name) silently overwrites the last element.
-        unset ($d);
+        unset($d);
 
-        return $data;
+        return $this->withoutHidden($data);
+    }
+
+    /**
+     * json_encode() on a model gives the same data as toJson(), so hidden fields are
+     * left out here as well instead of the model's public properties being dumped.
+     *
+     * @return mixed
+     */
+    public function jsonSerialize(): mixed
+    {
+        return $this->toArray();
+    }
+
+    /**
+     * Remove the model's hidden fields from a row.
+     *
+     * @param mixed $row
+     *
+     * @return mixed
+     */
+    private function withoutHidden($row)
+    {
+        if (!is_array($row) || empty($this->hidden))
+            return $row;
+
+        foreach ((array) $this->hidden as $field)
+            unset($row[$field]);
+
+        return $row;
     }
 
     /**
@@ -668,8 +744,9 @@ class dbObject {
      *
      * @return string Converted data
      */
-    public function toJson () {
-        return json_encode ($this->toArray());
+    public function toJson()
+    {
+        return json_encode($this->toArray());
     }
 
     /**
@@ -677,8 +754,9 @@ class dbObject {
      *
      * @return string Converted data
      */
-    public function __toString () {
-        return $this->toJson ();
+    public function __toString()
+    {
+        return $this->toJson();
     }
 
     /**
@@ -686,58 +764,61 @@ class dbObject {
      *
      * @param array $data
      */
-    private function processAllWith (&$data, $shouldReset = true) {
-        if (count ($this->_with) == 0)
+    private function processAllWith(&$data, $shouldReset = true)
+    {
+        if (count($this->_with) == 0)
             return;
 
         foreach ($this->_with as $name => $opts) {
-            $relationType = strtolower ($opts[0]);
+            $relationType = strtolower($opts[0]);
             $modelName = $opts[1];
             if ($relationType == 'hasone') {
                 $obj = new $modelName;
                 $table = $obj->dbTable;
                 $primaryKey = $obj->primaryKey;
-				
-                if (!isset ($data[$table])) {
+
+                if (!isset($data[$table])) {
                     $data[$name] = $this->$name;
                     continue;
                 }
-                if (!isset ($data[$table][$primaryKey]) || $data[$table][$primaryKey] === null) {
+                if (!isset($data[$table][$primaryKey]) || $data[$table][$primaryKey] === null) {
                     $data[$name] = null;
                 } else {
                     if ($this->returnType == 'Object') {
-                        $item = new $modelName ($data[$table]);
+                        $item = new $modelName($data[$table]);
                         $item->returnType = $this->returnType;
                         $item->isNew = false;
                         $data[$name] = $item;
+                    } else if ($this->returnType == 'Json') {
+                        $data[$name] = $obj->withoutHidden($data[$table]);
                     } else {
                         $data[$name] = $data[$table];
                     }
                 }
-                unset ($data[$table]);
-            }
-            else
+                unset($data[$table]);
+            } else
                 $data[$name] = $this->$name;
         }
         if ($shouldReset)
-            $this->_with = Array();
+            $this->_with = array();
     }
 
     /*
      * Function building hasOne joins for get/getOne method
      */
-    private function processHasOneWith () {
-        if (count ($this->_with) == 0)
+    private function processHasOneWith()
+    {
+        if (count($this->_with) == 0)
             return;
         foreach ($this->_with as $name => $opts) {
-            $relationType = strtolower ($opts[0]);
+            $relationType = strtolower($opts[0]);
             $modelName = $opts[1];
             $key = null;
-            if (isset ($opts[2]))
+            if (isset($opts[2]))
                 $key = $opts[2];
             if ($relationType == 'hasone') {
-                $this->db->setQueryOption ("MYSQLI_NESTJOIN");
-                $this->join ($modelName, $key);
+                $this->db->setQueryOption("MYSQLI_NESTJOIN");
+                $this->join($modelName, $key);
             }
         }
     }
@@ -745,55 +826,65 @@ class dbObject {
     /**
      * @param array $data
      */
-    private function processArrays (&$data) {
-        if (!is_array ($data))
+    private function processArrays(&$data)
+    {
+        if (!is_array($data))
             return;
 
         // Only convert columns that are actually present: a get() restricted to a subset
         // of fields would otherwise raise "undefined array key" for the rest.
         foreach ((array) $this->jsonFields as $key) {
-            if (isset ($data[$key]) && is_string ($data[$key]))
-                $data[$key] = json_decode ($data[$key]);
+            if (isset($data[$key]) && is_string($data[$key]))
+                $data[$key] = json_decode($data[$key]);
         }
 
         foreach ((array) $this->arrayFields as $key) {
-            if (isset ($data[$key]) && is_string ($data[$key]))
-                $data[$key] = explode ("|", $data[$key]);
+            if (isset($data[$key]) && is_string($data[$key]))
+                $data[$key] = explode("|", $data[$key]);
         }
     }
 
     /**
      * @param array $data
      */
-    private function validate ($data) {
+    private function validate($data)
+    {
         if (!$this->dbFields)
             return true;
 
-        if (!is_array ($this->errors))
-            $this->errors = Array ();
+        if (!is_array($this->errors))
+            $this->errors = array();
 
         foreach ($this->dbFields as $key => $desc) {
-        	if(in_array($key, $this->toSkip))
-        		continue;
+            if (in_array($key, $this->toSkip))
+                continue;
 
             $type = null;
             $required = false;
-            if (isset ($data[$key]))
+            if (isset($data[$key]))
                 $value = $data[$key];
             else
                 $value = null;
 
-            if (is_array ($value))
+            // SQL the application built itself with func(), now(), inc(), ... or a subquery
+            if ($value instanceof MysqliDbExpression || $value instanceof MysqliDb)
                 continue;
 
-            if (isset ($desc[0]))
+            // An array or any other object is not something a column can hold. Arrays
+            // used to skip validation here and were then read as SQL by MysqliDb.
+            if (is_array($value) || is_object($value)) {
+                $this->errors[] = array($this->dbTable . "." . $key => "invalid value");
+                continue;
+            }
+
+            if (isset($desc[0]))
                 $type = $desc[0];
-            if (isset ($desc[1]) && ($desc[1] == 'required'))
+            if (isset($desc[1]) && ($desc[1] == 'required'))
                 $required = true;
 
             // strlen(null) is deprecated as of PHP 8.1.
-            if ($required && ($value === null || strlen ((string) $value) == 0)) {
-                $this->errors[] = Array ($this->dbTable . "." . $key => "is required");
+            if ($required && ($value === null || strlen((string) $value) == 0)) {
+                $this->errors[] = array($this->dbTable . "." . $key => "is required");
                 continue;
             }
             // Falsy values (null, '', 0, '0', false) are not validated further. This
@@ -824,45 +915,46 @@ class dbObject {
             if (!$regexp)
                 continue;
 
-            if (!preg_match ($regexp, (string) $value)) {
-                $this->errors[] = Array ($this->dbTable . "." . $key => "$type validation failed");
+            if (!preg_match($regexp, (string) $value)) {
+                $this->errors[] = array($this->dbTable . "." . $key => "$type validation failed");
                 continue;
             }
         }
 
         // NB: this used to read `return !count($this->errors) > 0;`, which parses as
         // `(!count(...)) > 0` and only worked by accident.
-        return count ($this->errors) === 0;
+        return count($this->errors) === 0;
     }
 
-    private function prepareData () {
-        $this->errors = Array ();
-        $sqlData = Array();
+    private function prepareData()
+    {
+        $this->errors = array();
+        $sqlData = array();
 
         // count(null) is a TypeError in PHP 8, which made insert() fatal on an object
         // that had no properties set yet.
-        if (empty ($this->data))
-            return Array();
+        if (empty($this->data))
+            return array();
 
-        if (method_exists ($this, "preLoad"))
-            $this->preLoad ($this->data);
+        if (method_exists($this, "preLoad"))
+            $this->preLoad($this->data);
 
         if (!$this->dbFields)
             return $this->data;
 
         foreach ($this->data as $key => &$value) {
-        	if(in_array($key, $this->toSkip))
-        		continue;
+            if (in_array($key, $this->toSkip))
+                continue;
 
             if ($value instanceof dbObject && $value->isNew == true) {
                 $id = $value->save();
                 if ($id)
                     $value = $id;
                 else
-                    $this->errors = array_merge ($this->errors, $value->errors);
+                    $this->errors = array_merge($this->errors, $value->errors);
             }
 
-            if (!in_array ($key, array_keys ($this->dbFields)))
+            if (!in_array($key, array_keys($this->dbFields)))
                 continue;
 
             if (!is_array($value) && !is_object($value)) {
@@ -870,22 +962,28 @@ class dbObject {
                 continue;
             }
 
-            if (in_array ($key, (array) $this->jsonFields))
+            if ($value instanceof MysqliDbExpression || $value instanceof MysqliDb) {
+                $sqlData[$key] = $value;
+                continue;
+            }
+
+            if (in_array($key, (array) $this->jsonFields))
                 $sqlData[$key] = json_encode($value);
-            else if (in_array ($key, (array) $this->arrayFields))
-                $sqlData[$key] = implode ("|", $value);
+            else if (in_array($key, (array) $this->arrayFields))
+                $sqlData[$key] = implode("|", $value);
             else
                 $sqlData[$key] = $value;
         }
-        unset ($value);
+        unset($value);
 
         return $sqlData;
     }
 
-    private static function dbObjectAutoload ($classname) {
-        $filename = static::$modelPath . $classname .".php";
-        if (file_exists ($filename))
-            include ($filename);
+    private static function dbObjectAutoload($classname)
+    {
+        $filename = static::$modelPath . $classname . ".php";
+        if (file_exists($filename))
+            include($filename);
     }
 
     /*
@@ -895,11 +993,12 @@ class dbObject {
      *
      * @param string $path
      */
-    public static function autoload ($path = null) {
+    public static function autoload($path = null)
+    {
         if ($path)
             static::$modelPath = $path . "/";
         else
             static::$modelPath = __DIR__ . "/models/";
-        spl_autoload_register ("dbObject::dbObjectAutoload");
+        spl_autoload_register("dbObject::dbObjectAutoload");
     }
 }

@@ -1,17 +1,63 @@
 <?php
+
 /**
  * MysqliDb Class
  *
  * @category  Database Access
  * @package   MysqliDb
+ * @author    Premento <premento@outlook.com>
  * @author    Jeffery Way <jeffrey@jeffrey-way.com>
  * @author    Josh Campbell <jcampbell@ajillion.com>
  * @author    Alexander V. Butenko <a.butenka@gmail.com>
- * @copyright Copyright (c) 2010-2017
+ * @copyright Copyright (c) 2010-2026
  * @license   http://opensource.org/licenses/gpl-3.0.html GNU Public License
- * @link      http://github.com/joshcam/PHP-MySQLi-Database-Class
- * @version   2.10.0
+ * @link      http://github.com/premento/PHP-MySQLi-Database-Class
+ * @version   5.0.0
  */
+
+/**
+ * A piece of SQL the application asked for explicitly.
+ *
+ * MysqliDb::func(), now(), inc(), dec() and not() return one of these. insert(),
+ * update(), orderBy() and groupBy() only inline SQL that arrives wrapped in this class.
+ * A plain array is never treated as SQL, so data decoded from a request (for example the
+ * JSON body {"col": {"[F]": ["..."]}}) cannot turn itself into an expression.
+ */
+final class MysqliDbExpression
+{
+    const FUNC = 'F';
+    const INCREMENT = 'I';
+    const NEGATE = 'N';
+
+    /** @var string One of the class constants. */
+    public readonly string $type;
+
+    /** @var string The SQL fragment, the signed amount for INCREMENT, or a column for NEGATE. */
+    public readonly string $sql;
+
+    /** @var array Values to bind to the ? placeholders of a FUNC fragment. */
+    public readonly array $params;
+
+    public function __construct(string $type, string $sql = '', array $params = array())
+    {
+        if ($type !== self::FUNC && $type !== self::INCREMENT && $type !== self::NEGATE) {
+            throw new InvalidArgumentException('Unknown expression type');
+        }
+
+        $this->type = $type;
+        $this->sql = $sql;
+        $this->params = $params;
+    }
+}
+
+/**
+ * Marks "no value was passed" for where(), having() and joinWhere().
+ *
+ * This used to be the string 'DBNULL', which meant a visitor could send that string as a
+ * value and have the comparison silently dropped from the query. An object cannot arrive
+ * through request data.
+ */
+final class MysqliDbNoValue {}
 
 class MysqliDb
 {
@@ -105,14 +151,14 @@ class MysqliDb
      *
      * @var array
      */
-	protected $_tableLocks = array();
+    protected $_tableLocks = array();
 
     /**
      * Variable which holds the current table lock method.
      *
      * @var string
      */
-	protected $_tableLockMethod = "READ";
+    protected $_tableLockMethod = "READ";
 
     /**
      * Dynamic array that holds a combination of where condition/table data value types and parameter references
@@ -269,6 +315,44 @@ class MysqliDb
     protected $_lastMysqliException = null;
 
     /**
+     * Read a string-keyed array passed as a where()/having() value as
+     * array(operator => value), e.g. where('id', Array('>=' => 50)).
+     *
+     * Off by default. Request data can produce the same shape (?id[>]=0 arrives in PHP as
+     * array('>' => '0')), so with this on, a value taken straight from $_GET, $_POST or a
+     * JSON body lets the visitor choose the comparison operator. Only enable it if every
+     * value handed to where()/having() is a scalar or was built by your own code.
+     *
+     * @var bool
+     */
+    public $allowOperatorInValue = false;
+
+    /**
+     * Append the SQL text to the exception thrown when a statement cannot be prepared.
+     *
+     * Off by default, because exception messages tend to end up on screen or in logs and
+     * the statement gives away table and column names. The failed statement is always
+     * available through getLastQuery(). Turn this on in development if you prefer.
+     *
+     * @var bool
+     */
+    public $includeQueryInErrors = false;
+
+    /**
+     * Whether LOCK TABLES is currently in effect on this object's connection.
+     *
+     * @var bool
+     */
+    protected $_tablesLocked = false;
+
+    /**
+     * Set by copy() for the duration of its own serialise round trip only.
+     *
+     * @var bool
+     */
+    protected $_serializeCredentials = false;
+
+    /**
      * @param string|array $host Hostname, a mysqli instance, or an associative array
      *                           of connection settings (host, username, password, db,
      *                           port, socket, charset, prefix, isSubQuery)
@@ -279,7 +363,7 @@ class MysqliDb
      * @param string $charset
      * @param string $socket
      */
-    public function __construct($host = null, $username = null, $password = null, $db = null, $port = null, $charset = 'utf8', $socket = null)
+    public function __construct($host = null, $username = null, #[\SensitiveParameter] $password = null, $db = null, $port = null, $charset = 'utf8mb4', $socket = null)
     {
         $isSubQuery = false;
         $prefix = null;
@@ -378,12 +462,11 @@ class MysqliDb
      */
     public function connect($connectionName = 'default')
     {
-        if(!isset($this->connectionsSettings[$connectionName]))
+        if (!isset($this->connectionsSettings[$connectionName]))
             throw new Exception('Connection profile not set');
 
         $pro = $this->connectionsSettings[$connectionName];
-        $params = array_values($pro);
-        $charset = array_pop($params);
+        $charset = $pro['charset'];
 
         if ($this->isSubQuery) {
             return;
@@ -397,8 +480,7 @@ class MysqliDb
         // with connect_error set when the host application disabled that reporting mode.
         // Both are translated into this class' own Exception so callers see one behaviour.
         try {
-            $mysqlic = new ReflectionClass('mysqli');
-            $mysqli = $mysqlic->newInstanceArgs($params);
+            $mysqli = new mysqli($pro['host'], $pro['username'], $pro['password'], $pro['db'], $pro['port'], $pro['socket']);
         } catch (mysqli_sql_exception $e) {
             throw new Exception('Connect Error ' . $e->getCode() . ': ' . $e->getMessage(), (int) $e->getCode(), $e);
         }
@@ -408,7 +490,18 @@ class MysqliDb
         }
 
         if (!empty($charset)) {
-            $mysqli->set_charset($charset);
+            // A connection that silently stays on the server's default character set is
+            // a data integrity problem, so a failure here is reported rather than ignored.
+            try {
+                $charsetOk = $mysqli->set_charset($charset);
+            } catch (mysqli_sql_exception $e) {
+                $charsetOk = false;
+            }
+
+            if (!$charsetOk) {
+                $mysqli->close();
+                throw new Exception('Could not set the connection character set to ' . $charset);
+            }
         }
         $this->_mysqli[$connectionName] = $mysqli;
     }
@@ -540,7 +633,7 @@ class MysqliDb
         $this->_lastInsertId = null;
         $this->_updateColumns = null;
         $this->_mapKey = null;
-        if(!$this->_transaction_in_progress ) {
+        if (!$this->_transaction_in_progress) {
             $this->defConnectionName = 'default';
         }
         $this->autoReconnectCount = 0;
@@ -606,8 +699,8 @@ class MysqliDb
      * @return bool|mysqli_result
      * @throws Exception
      */
-	private function queryUnprepared($query)
-	{
+    private function queryUnprepared($query)
+    {
         $mysqli = $this->mysqli();
 
         // Execute query. _muteMysqliError() normalises the PHP 8.1+ exception mode
@@ -621,6 +714,15 @@ class MysqliDb
             return $stmt;
 
         if ($mysqli->errno === 2006 && $this->autoReconnect === true && $this->autoReconnectCount === 0) {
+            if ($this->_transaction_in_progress || $this->_tablesLocked) {
+                $this->_connectionLostMidSession();
+                throw new Exception(
+                    'MySQL server has gone away while a transaction or table lock was open. '
+                        . 'The server has rolled the transaction back and released the locks; nothing was committed.',
+                    2006
+                );
+            }
+
             $this->connect($this->defConnectionName);
             $this->autoReconnectCount++;
             return $this->queryUnprepared($query);
@@ -639,8 +741,17 @@ class MysqliDb
      * @var string[]
      */
     private static $_noPrefixKeywords = array(
-        'DUAL', 'OUTFILE', 'DUMPFILE', 'LOW_PRIORITY', 'HIGH_PRIORITY', 'DELAYED',
-        'IGNORE', 'QUICK', 'LATERAL', 'ONLY', 'SELECT',
+        'DUAL',
+        'OUTFILE',
+        'DUMPFILE',
+        'LOW_PRIORITY',
+        'HIGH_PRIORITY',
+        'DELAYED',
+        'IGNORE',
+        'QUICK',
+        'LATERAL',
+        'ONLY',
+        'SELECT',
     );
 
     /**
@@ -649,6 +760,8 @@ class MysqliDb
      * The query is scanned rather than blindly search/replaced, so string literals,
      * quoted identifiers and comments are left untouched, and "ON DUPLICATE KEY UPDATE"
      * is not mistaken for an UPDATE statement.
+     *
+     * Every table of a comma separated list ("FROM a, b") is prefixed.
      *
      * Two things are deliberately left alone:
      *  - schema qualified names ("otherdb.users"), because the schema is explicit; and
@@ -683,37 +796,69 @@ class MysqliDb
               (?P<tbl>[A-Za-z0-9_$-]+)
               (?P=open)
               (?P<qual>\s*\.\s*`?[A-Za-z0-9_$-]+`?)?
+              (?P<list>
+                  (?:\s+(?:AS\s+)?`?[A-Za-z0-9_$]+`?)?
+                  (?:
+                      \s*,\s*`?[A-Za-z0-9_$-]+`?
+                      (?:\s*\.\s*`?[A-Za-z0-9_$-]+`?)?
+                      (?:\s+(?:AS\s+)?`?[A-Za-z0-9_$]+`?)?
+                  )+
+              )?
         /isx';
 
-        $result = preg_replace_callback($pattern, static function ($m) {
+        // Decides whether one table name gets the prefix, and returns it ready to emit.
+        // $original is handed back untouched when the name must be left alone.
+        $prefixed = static function ($table, $qualifier, $original) {
+            // Schema qualified name: the caller was explicit, leave it as written.
+            if ($qualifier !== null && $qualifier !== '') {
+                return $original;
+            }
+
+            if (in_array(strtoupper($table), self::$_noPrefixKeywords, true)) {
+                return $original;
+            }
+
+            // Already prefixed, do not prefix twice.
+            if (strncmp($table, self::$prefix, strlen(self::$prefix)) === 0) {
+                return $original;
+            }
+
+            return '`' . self::$prefix . $table . '`';
+        };
+
+        $result = preg_replace_callback($pattern, static function ($m) use ($prefixed) {
             // Anything matched by the skip branch is passed through verbatim.
             if (isset($m['skip']) && $m['skip'] !== '') {
                 return $m[0];
             }
 
-            $table = $m['tbl'];
+            $qualifier = isset($m['qual']) ? $m['qual'] : '';
+            $list = isset($m['list']) ? $m['list'] : '';
+            $first = $m['open'] . $m['tbl'] . $m['open'] . $qualifier;
 
-            // Schema qualified name: the caller was explicit, leave it as written.
-            if (isset($m['qual']) && $m['qual'] !== '') {
-                return $m[0];
+            // "FROM a, b c, d": the tables after the first one used to be skipped, so
+            // they were read without the prefix.
+            if ($list !== '') {
+                $list = preg_replace_callback(
+                    '/(,\s*)((`?)([A-Za-z0-9_$-]+)\3(\s*\.\s*`?[A-Za-z0-9_$-]+`?)?)/',
+                    static function ($item) use ($prefixed) {
+                        return $item[1] . $prefixed($item[4], isset($item[5]) ? $item[5] : '', $item[2]);
+                    },
+                    $list
+                );
             }
 
-            if (in_array(strtoupper($table), self::$_noPrefixKeywords, true)) {
-                return $m[0];
-            }
-
-            // Already prefixed, do not prefix twice.
-            if (strncmp($table, self::$prefix, strlen(self::$prefix)) === 0) {
-                return $m[0];
-            }
-
-            return $m['kw'] . '`' . self::$prefix . $table . '`';
+            return $m['kw'] . $prefixed($m['tbl'], $qualifier, $first) . $list;
         }, $query);
 
         // preg_replace_callback() returns null if the subject could not be processed
-        // (for example a backtrack limit hit on a very large query). Never silently
-        // hand back a broken or empty query in that case.
-        return $result === null ? $query : $result;
+        // (for example a backtrack limit hit on a very large query). Running the query
+        // as it was written would read the unprefixed tables, so that is refused.
+        if ($result === null) {
+            throw new Exception('rawAddPrefix(): the query could not be scanned for table names');
+        }
+
+        return $result;
     }
 
     /**
@@ -796,7 +941,7 @@ class MysqliDb
             return $res[0][$key];
         }
 
-        $newRes = Array();
+        $newRes = array();
         for ($i = 0; $i < $this->count; $i++) {
             $newRes[] = $res[$i][$key];
         }
@@ -835,12 +980,28 @@ class MysqliDb
      */
     public function setQueryOption($options)
     {
-        $allowedOptions = Array('ALL', 'DISTINCT', 'DISTINCTROW', 'HIGH_PRIORITY', 'STRAIGHT_JOIN', 'SQL_SMALL_RESULT',
-            'SQL_BIG_RESULT', 'SQL_BUFFER_RESULT', 'SQL_CACHE', 'SQL_NO_CACHE', 'SQL_CALC_FOUND_ROWS',
-            'LOW_PRIORITY', 'IGNORE', 'QUICK', 'MYSQLI_NESTJOIN', 'FOR UPDATE', 'LOCK IN SHARE MODE');
+        $allowedOptions = array(
+            'ALL',
+            'DISTINCT',
+            'DISTINCTROW',
+            'HIGH_PRIORITY',
+            'STRAIGHT_JOIN',
+            'SQL_SMALL_RESULT',
+            'SQL_BIG_RESULT',
+            'SQL_BUFFER_RESULT',
+            'SQL_CACHE',
+            'SQL_NO_CACHE',
+            'SQL_CALC_FOUND_ROWS',
+            'LOW_PRIORITY',
+            'IGNORE',
+            'QUICK',
+            'MYSQLI_NESTJOIN',
+            'FOR UPDATE',
+            'LOCK IN SHARE MODE'
+        );
 
         if (!is_array($options)) {
-            $options = Array($options);
+            $options = array($options);
         }
 
         foreach ($options as $option) {
@@ -964,7 +1125,7 @@ class MysqliDb
             return null;
         }
 
-        $newRes = Array();
+        $newRes = array();
         for ($i = 0; $i < $this->count; $i++) {
             $newRes[] = $res[$i]['retval'];
         }
@@ -995,19 +1156,19 @@ class MysqliDb
      * @return bool|array Boolean indicating the insertion failed (false), else return id-array ([int])
      * @throws Exception
      */
-    public function insertMulti($tableName, array $multiInsertData,?array $dataKeys = null)
+    public function insertMulti($tableName, array $multiInsertData, ?array $dataKeys = null)
     {
         // only auto-commit our inserts, if no transaction is currently running
         $autoCommit = (isset($this->_transaction_in_progress) ? !$this->_transaction_in_progress : true);
         $ids = array();
 
-        if($autoCommit) {
+        if ($autoCommit) {
             $this->startTransaction();
         }
 
         try {
             foreach ($multiInsertData as $rowIndex => $insertData) {
-                if($dataKeys !== null) {
+                if ($dataKeys !== null) {
                     // apply column-names if given, else assume they're already given in the data
                     if (!is_array($insertData) || count($dataKeys) !== count($insertData)) {
                         // array_combine() raises a ValueError on a length mismatch. Report
@@ -1023,8 +1184,8 @@ class MysqliDb
                 }
 
                 $id = $this->insert($tableName, $insertData);
-                if(!$id) {
-                    if($autoCommit) {
+                if (!$id) {
+                    if ($autoCommit) {
                         $this->rollback();
                     }
                     return false;
@@ -1032,13 +1193,13 @@ class MysqliDb
                 $ids[] = $id;
             }
         } catch (Exception $e) {
-            if($autoCommit) {
+            if ($autoCommit) {
                 $this->rollback();
             }
             throw $e;
         }
 
-        if($autoCommit) {
+        if ($autoCommit) {
             $this->commit();
         }
 
@@ -1152,22 +1313,25 @@ class MysqliDb
      *
      * @uses $MySqliDb->where('id', 7)->where('title', 'MyTitle');
      *
-     * @param string $whereProp  The name of the database field.
-     * @param mixed  $whereValue The value of the database field.
-     * @param string $operator   Comparison operator. Default is =
+     * @param string $whereProp  The name of the database field, or a complete raw condition
+     *                           when no value is given. Written into the query as it is.
+     * @param mixed  $whereValue The value to compare with. Always bound, never interpreted.
+     *                           An array is only accepted for IN / BETWEEN, or as the bind
+     *                           values of a raw condition that has its own ? placeholders.
+     * @param string $operator   Comparison operator from a fixed list. Default is =
      * @param string $cond       Condition of where statement (OR, AND)
      *
      * @return MysqliDb
+     * @throws Exception
      */
-    public function where($whereProp, $whereValue = 'DBNULL', $operator = '=', $cond = 'AND')
+    public function where($whereProp, $whereValue = new MysqliDbNoValue(), $operator = '=', $cond = 'AND')
     {
-        // Support the documented operator-as-key form, e.g. where('id', Array('>=' => 50)).
+        // Array(operator => value), e.g. where('id', Array('>=' => 50)), is only read as
+        // such when $allowOperatorInValue is on: request data can produce that shape too.
         // A numerically indexed array is *not* this form: it carries bind values for a raw
         // condition such as where('(id = ? or id = ?)', Array(6, 2)).
-        if (is_array($whereValue) && ($key = key($whereValue)) !== null && !is_int($key)) {
-            $operator = $key;
-            $whereValue = $whereValue[$key];
-        }
+        list($whereValue, $operator) = $this->_operatorFromValue($whereValue, $operator, 'where');
+        $cond = $this->_checkConjunction($cond);
 
         if (count($this->_where) == 0) {
             $cond = '';
@@ -1204,7 +1368,7 @@ class MysqliDb
      *
      * @return MysqliDb
      */
-    public function orWhere($whereProp, $whereValue = 'DBNULL', $operator = '=')
+    public function orWhere($whereProp, $whereValue = new MysqliDbNoValue(), $operator = '=')
     {
         return $this->where($whereProp, $whereValue, $operator, 'OR');
     }
@@ -1223,14 +1387,12 @@ class MysqliDb
      * @return MysqliDb
      */
 
-    public function having($havingProp, $havingValue = 'DBNULL', $operator = '=', $cond = 'AND')
+    public function having($havingProp, $havingValue = new MysqliDbNoValue(), $operator = '=', $cond = 'AND')
     {
-        // Support the operator-as-key form, e.g. having('total', Array('>' => 10)).
+        // Array(operator => value) is only read as such when $allowOperatorInValue is on.
         // A numerically indexed array carries bind values instead and is left alone.
-        if (is_array($havingValue) && ($key = key($havingValue)) !== null && !is_int($key)) {
-            $operator = $key;
-            $havingValue = $havingValue[$key];
-        }
+        list($havingValue, $operator) = $this->_operatorFromValue($havingValue, $operator, 'having');
+        $cond = $this->_checkConjunction($cond);
 
         if (count($this->_having) == 0) {
             $cond = '';
@@ -1251,7 +1413,7 @@ class MysqliDb
      *
      * @return MysqliDb
      */
-    public function orHaving($havingProp, $havingValue = 'DBNULL', $operator = '=')
+    public function orHaving($havingProp, $havingValue = new MysqliDbNoValue(), $operator = '=')
     {
         return $this->having($havingProp, $havingValue, $operator, 'OR');
     }
@@ -1283,7 +1445,7 @@ class MysqliDb
             $joinTable = self::$prefix . $joinTable;
         }
 
-        $this->_join[] = Array($joinType, $joinTable, $joinCondition);
+        $this->_join[] = array($joinType, $joinTable, $joinCondition);
 
         return $this;
     }
@@ -1302,61 +1464,65 @@ class MysqliDb
      * @return boolean
      * @throws Exception
      */
-	public function loadData($importTable, $importFile, $importSettings = null)
+    public function loadData($importTable, $importFile, $importSettings = null)
     {
-		// We have to check if the file exists
-		if (!file_exists($importFile)) {
-			// Throw an exception
-			throw new Exception("importCSV -> importFile " . $importFile . " does not exists!");
-		}
+        // We have to check if the file exists
+        if (!file_exists($importFile)) {
+            // Throw an exception
+            throw new Exception("importCSV -> importFile " . $importFile . " does not exists!");
+        }
 
-		// Define the default values
-		// We will merge it later
-		$settings = Array("fieldChar" => ';', "lineChar" => PHP_EOL, "linesToIgnore" => 1);
+        // Define the default values
+        // We will merge it later
+        $settings = array("fieldChar" => ';', "lineChar" => PHP_EOL, "linesToIgnore" => 1);
 
-		// Check the import settings
-		if (gettype($importSettings) == "array") {
-			// Merge the default array with the custom one
-			$settings = array_merge($settings, $importSettings);
-		}
+        // Check the import settings
+        if (gettype($importSettings) == "array") {
+            // Merge the default array with the custom one
+            $settings = array_merge($settings, $importSettings);
+        }
 
-		// Add the prefix to the import table
-		$table = self::$prefix . $this->_escapeIdentifier($importTable);
+        // Add the prefix to the import table
+        $table = $this->_quoteTableName($importTable);
 
-		// Add 1 more slash to every slash so maria will interpret it as a path
-		$importFile = str_replace("\\", "\\\\", $importFile);
+        // Add 1 more slash to every slash so maria will interpret it as a path
+        $importFile = str_replace("\\", "\\\\", $importFile);
 
-		// Switch between LOAD DATA and LOAD DATA LOCAL
-		$loadDataLocal = isset($settings["loadDataLocal"]) ? 'LOCAL' : '';
+        // Switch between LOAD DATA and LOAD DATA LOCAL
+        $loadDataLocal = isset($settings["loadDataLocal"]) ? 'LOCAL' : '';
 
-		// The statement below has to run unprepared, so every interpolated value is
-		// escaped explicitly. Without this a caller-supplied filename or delimiter can
-		// terminate the string literal and inject arbitrary SQL.
-		$sqlSyntax = sprintf('LOAD DATA %s INFILE \'%s\' INTO TABLE %s',
-			$loadDataLocal, $this->escape($importFile), $table);
+        // The statement below has to run unprepared, so every interpolated value is
+        // escaped explicitly. Without this a caller-supplied filename or delimiter can
+        // terminate the string literal and inject arbitrary SQL.
+        $sqlSyntax = sprintf(
+            'LOAD DATA %s INFILE \'%s\' INTO TABLE %s',
+            $loadDataLocal,
+            $this->escape($importFile),
+            $table
+        );
 
-		// FIELDS
-		$sqlSyntax .= sprintf(' FIELDS TERMINATED BY \'%s\'', $this->escape($settings["fieldChar"]));
-		if (isset($settings["fieldEnclosure"])) {
-			$sqlSyntax .= sprintf(' ENCLOSED BY \'%s\'', $this->escape($settings["fieldEnclosure"]));
-		}
+        // FIELDS
+        $sqlSyntax .= sprintf(' FIELDS TERMINATED BY \'%s\'', $this->escape($settings["fieldChar"]));
+        if (isset($settings["fieldEnclosure"])) {
+            $sqlSyntax .= sprintf(' ENCLOSED BY \'%s\'', $this->escape($settings["fieldEnclosure"]));
+        }
 
-		// LINES
-		$sqlSyntax .= sprintf(' LINES TERMINATED BY \'%s\'', $this->escape($settings["lineChar"]));
-		if (isset($settings["lineStarting"])) {
-			$sqlSyntax .= sprintf(' STARTING BY \'%s\'', $this->escape($settings["lineStarting"]));
-		}
+        // LINES
+        $sqlSyntax .= sprintf(' LINES TERMINATED BY \'%s\'', $this->escape($settings["lineChar"]));
+        if (isset($settings["lineStarting"])) {
+            $sqlSyntax .= sprintf(' STARTING BY \'%s\'', $this->escape($settings["lineStarting"]));
+        }
 
-		// IGNORE LINES
-		$sqlSyntax .= sprintf(' IGNORE %d LINES', (int) $settings["linesToIgnore"]);
+        // IGNORE LINES
+        $sqlSyntax .= sprintf(' IGNORE %d LINES', (int) $settings["linesToIgnore"]);
 
-		// Execute the query unprepared because LOAD DATA only works with unprepared statements.
-		$result = $this->queryUnprepared($sqlSyntax);
+        // Execute the query unprepared because LOAD DATA only works with unprepared statements.
+        $result = $this->queryUnprepared($sqlSyntax);
 
-		// Are there rows modified?
-		// Let the user know if the import failed / succeeded
-		return (bool) $result;
-	}
+        // Are there rows modified?
+        // Let the user know if the import failed / succeeded
+        return (bool) $result;
+    }
 
     /**
      * This method is useful for importing XML files into a specific table.
@@ -1371,54 +1537,59 @@ class MysqliDb
      * @return boolean Returns true if the import succeeded, false if it failed.
      * @throws Exception
      */
-	public function loadXml($importTable, $importFile, $importSettings = null)
-	{
-		// We have to check if the file exists
-		if(!file_exists($importFile)) {
-			// Does not exists
-			throw new Exception("loadXml: Import file does not exists");
-		}
+    public function loadXml($importTable, $importFile, $importSettings = null)
+    {
+        // We have to check if the file exists
+        if (!file_exists($importFile)) {
+            // Does not exists
+            throw new Exception("loadXml: Import file does not exists");
+        }
 
-		// Create default values
-		$settings 			= Array("linesToIgnore" => 0);
+        // Create default values
+        $settings             = array("linesToIgnore" => 0);
 
-		// Check the import settings
-		if(gettype($importSettings) == "array") {
-			$settings = array_merge($settings, $importSettings);
-		}
+        // Check the import settings
+        if (gettype($importSettings) == "array") {
+            $settings = array_merge($settings, $importSettings);
+        }
 
-		// Add the prefix to the import table
-		$table = self::$prefix . $this->_escapeIdentifier($importTable);
+        // Add the prefix to the import table
+        $table = $this->_quoteTableName($importTable);
 
-		// Add 1 more slash to every slash so maria will interpret it as a path
-		$importFile = str_replace("\\", "\\\\", $importFile);
+        // Add 1 more slash to every slash so maria will interpret it as a path
+        $importFile = str_replace("\\", "\\\\", $importFile);
 
-		// Runs unprepared, so interpolated values are escaped explicitly. See loadData().
-		$sqlSyntax = sprintf('LOAD XML INFILE \'%s\' INTO TABLE %s',
-								 $this->escape($importFile), $table);
+        // Runs unprepared, so interpolated values are escaped explicitly. See loadData().
+        $sqlSyntax = sprintf(
+            'LOAD XML INFILE \'%s\' INTO TABLE %s',
+            $this->escape($importFile),
+            $table
+        );
 
-		// FIELDS
-		if(isset($settings["rowTag"])) {
-			$sqlSyntax .= sprintf(' ROWS IDENTIFIED BY \'%s\'', $this->escape($settings["rowTag"]));
-		}
+        // FIELDS
+        if (isset($settings["rowTag"])) {
+            $sqlSyntax .= sprintf(' ROWS IDENTIFIED BY \'%s\'', $this->escape($settings["rowTag"]));
+        }
 
-		// IGNORE LINES
-		$sqlSyntax .= sprintf(' IGNORE %d LINES', (int) $settings["linesToIgnore"]);
+        // IGNORE LINES
+        $sqlSyntax .= sprintf(' IGNORE %d LINES', (int) $settings["linesToIgnore"]);
 
-		// Exceute the query unprepared because LOAD XML only works with unprepared statements.
-		$result = $this->queryUnprepared($sqlSyntax);
+        // Exceute the query unprepared because LOAD XML only works with unprepared statements.
+        $result = $this->queryUnprepared($sqlSyntax);
 
-		// Are there rows modified?
-		// Let the user know if the import failed / succeeded
-		return (bool) $result;
-	}
+        // Are there rows modified?
+        // Let the user know if the import failed / succeeded
+        return (bool) $result;
+    }
 
     /**
      * This method allows you to specify multiple (method chaining optional) ORDER BY statements for SQL queries.
      *
      * @uses $MySqliDb->orderBy('id', 'desc')->orderBy('name', 'desc', '^[a-z]')->orderBy('name', 'desc');
      *
-     * @param string $orderByField         The name of the database field.
+     * @param string|MysqliDbExpression $orderByField A column name (or comma separated column
+     *                                                names), "RAND ()", or $db->func('...') for
+     *                                                any other SQL expression.
      * @param string $orderbyDirection
      * @param mixed  $customFieldsOrRegExp Array with fieldset for ORDER BY FIELD() ordering or string with regular expression for ORDER BY REGEXP ordering
      *
@@ -1427,10 +1598,10 @@ class MysqliDb
      */
     public function orderBy($orderByField, $orderbyDirection = "DESC", $customFieldsOrRegExp = null)
     {
-        $allowedDirection = Array("ASC", "DESC");
+        $allowedDirection = array("ASC", "DESC");
         // Cast explicitly: passing null to trim() is deprecated as of PHP 8.1.
         $orderbyDirection = strtoupper(trim((string) $orderbyDirection));
-        $orderByField = preg_replace("/[^ -a-z0-9\.\(\),_`\*\'\"]+/i", '', $orderByField);
+        $orderByField = $this->_sortExpression($orderByField, 'orderBy');
 
         // Add table prefix to orderByField if needed.
         //FIXME: We are adding prefix only if table is enclosed into `` to distinguish aliases
@@ -1465,15 +1636,15 @@ class MysqliDb
      *
      * @uses $MySqliDb->groupBy('name');
      *
-     * @param string $groupByField The name of the database field.
+     * @param string|MysqliDbExpression $groupByField A column name (or comma separated column
+     *                                                names), or $db->func('...') for any
+     *                                                other SQL expression.
      *
      * @return MysqliDb
      */
     public function groupBy($groupByField)
     {
-        $groupByField = preg_replace("/[^-a-z0-9\.\(\),_\* <>=!]+/i", '', $groupByField);
-
-        $this->_groupBy[] = $groupByField;
+        $this->_groupBy[] = $this->_sortExpression($groupByField, 'groupBy');
         return $this;
     }
 
@@ -1488,20 +1659,20 @@ class MysqliDb
      * @throws Exception
      * @return MysqliDb
      */
-	public function setLockMethod($method)
-	{
-		$method = strtoupper(trim((string) $method));
+    public function setLockMethod($method)
+    {
+        $method = strtoupper(trim((string) $method));
 
-		// NB: this used to read `case "READ" || "WRITE":`, which evaluates to `case true:`
-		// and therefore accepted every non-empty string.
-		if ($method !== 'READ' && $method !== 'WRITE') {
-			throw new Exception("Bad lock type: Can be either READ or WRITE");
-		}
+        // NB: this used to read `case "READ" || "WRITE":`, which evaluates to `case true:`
+        // and therefore accepted every non-empty string.
+        if ($method !== 'READ' && $method !== 'WRITE') {
+            throw new Exception("Bad lock type: Can be either READ or WRITE");
+        }
 
-		$this->_tableLockMethod = $method;
+        $this->_tableLockMethod = $method;
 
-		return $this;
-	}
+        return $this;
+    }
 
     /**
      * Locks a table for R/W action.
@@ -1513,41 +1684,55 @@ class MysqliDb
      * @return bool if succeeded;
      * @throws Exception
      */
-	public function lock($table)
-	{
-		$tables = is_array($table) ? $table : array($table);
+    public function lock($table)
+    {
+        $tables = is_array($table) ? $table : array($table);
 
-		$locks = array();
-		foreach ($tables as $value) {
-			if (!is_string($value)) {
-				continue;
-			}
-			// NB: comma placement used to be driven by the array *key*, which produced
-			// invalid SQL for any array that was not sequentially indexed from zero.
-			$locks[] = self::$prefix . $value . " " . $this->_tableLockMethod;
-		}
+        $locks = array();
+        foreach ($tables as $value) {
+            if (!is_string($value)) {
+                continue;
+            }
 
-		if (empty($locks)) {
-			throw new Exception("Lock failed: no table name given");
-		}
+            // "name" or "name [AS] alias". LOCK TABLES cannot be prepared, so the names
+            // are validated and quoted rather than concatenated as given.
+            if (!preg_match('/^\s*(`[^`\x00]+`|[A-Za-z0-9_$\x80-\xff.]+)(?:\s+(?:AS\s+)?(`[^`\x00]+`|[A-Za-z0-9_$\x80-\xff]+))?\s*$/iD', $value, $m)) {
+                throw new Exception("Lock failed: invalid table name");
+            }
 
-		$this->_query = "LOCK TABLES " . implode(", ", $locks);
-		$description = implode(", ", $locks);
+            $lock = $this->_quoteTableName($m[1]);
+            if (isset($m[2]) && $m[2] !== '') {
+                $lock .= " AS " . $this->_quoteIdentifier($m[2]);
+            }
 
-		// Execute the query unprepared because LOCK only works with unprepared statements.
-		$result = $this->queryUnprepared($this->_query);
-		$errno  = $this->mysqli()->errno;
+            // NB: comma placement used to be driven by the array *key*, which produced
+            // invalid SQL for any array that was not sequentially indexed from zero.
+            $locks[] = $lock . " " . $this->_tableLockMethod;
+        }
 
-		// Reset the query
-		$this->reset();
+        if (empty($locks)) {
+            throw new Exception("Lock failed: no table name given");
+        }
 
-		if (!$result) {
-			throw new Exception("Locking of table " . $description . " failed", $errno);
-		}
+        $this->_query = "LOCK TABLES " . implode(", ", $locks);
+        $description = implode(", ", $locks);
 
-		// We can't return ourself because if one table gets locked, all other ones get unlocked!
-		return true;
-	}
+        // Execute the query unprepared because LOCK only works with unprepared statements.
+        $result = $this->queryUnprepared($this->_query);
+        $errno  = $this->mysqli()->errno;
+
+        // Reset the query
+        $this->reset();
+
+        if (!$result) {
+            throw new Exception("Locking of table " . $description . " failed", $errno);
+        }
+
+        $this->_tablesLocked = true;
+
+        // We can't return ourself because if one table gets locked, all other ones get unlocked!
+        return true;
+    }
 
     /**
      * Unlocks all tables in a database.
@@ -1557,24 +1742,25 @@ class MysqliDb
      * @return MysqliDb
      * @throws Exception
      */
-	public function unlock()
-	{
-		// Build the query
-		$this->_query = "UNLOCK TABLES";
+    public function unlock()
+    {
+        // Build the query
+        $this->_query = "UNLOCK TABLES";
 
-		// Execute the query unprepared because UNLOCK and LOCK only works with unprepared statements.
-		$result = $this->queryUnprepared($this->_query);
+        // Execute the query unprepared because UNLOCK and LOCK only works with unprepared statements.
+        $result = $this->queryUnprepared($this->_query);
         $errno  = $this->mysqli()->errno;
 
-		// Reset the query
-		$this->reset();
+        // Reset the query
+        $this->reset();
+        $this->_tablesLocked = false;
 
-		if (!$result) {
-			throw new Exception("Unlocking of tables failed", $errno);
-		}
+        if (!$result) {
+            throw new Exception("Unlocking of tables failed", $errno);
+        }
 
-		return $this;
-	}
+        return $this;
+    }
 
 
     /**
@@ -1617,13 +1803,126 @@ class MysqliDb
      */
     protected function _escapeIdentifier($identifier)
     {
-        $identifier = (string) $identifier;
+        return $this->_quoteIdentifier($identifier);
+    }
 
-        if ($identifier === '' || preg_match('/[`\x00]/', $identifier)) {
-            throw new Exception('Invalid identifier: ' . $identifier);
+    /**
+     * Quote a column or table name as a MySQL identifier.
+     *
+     * Each dot separated part is wrapped in backticks, with any backtick inside it
+     * doubled, so the name cannot end its own quoting: `a`.`b`. A part that already
+     * arrives wrapped in backticks is not wrapped twice. A name that is not a clean
+     * dot separated list is quoted whole, as one (probably nonexistent) identifier.
+     *
+     * @param mixed $identifier
+     *
+     * @return string
+     * @throws Exception
+     */
+    protected function _quoteIdentifier($identifier)
+    {
+        if (!is_string($identifier) && !is_int($identifier)) {
+            throw new Exception('Invalid identifier: expected a name, got ' . gettype($identifier));
         }
 
-        return $identifier;
+        $identifier = (string) $identifier;
+
+        if ($identifier === '' || strpos($identifier, "\0") !== false) {
+            throw new Exception('Invalid identifier');
+        }
+
+        // Split "a.b" / "`a`.`b`" into its parts. Anything that does not parse cleanly
+        // as dot separated names is kept whole and quoted as one single identifier.
+        $parts = array();
+        $offset = 0;
+        $length = strlen($identifier);
+        $separator = '';
+
+        while (
+            $offset < $length
+            && preg_match('/\G(?:`((?:[^`]|``)+)`|([^.`]+))(\.|\z)/', $identifier, $m, 0, $offset)
+        ) {
+            $parts[] = $m[2] !== '' ? $m[2] : str_replace('``', '`', $m[1]);
+            $separator = $m[3];
+            $offset += strlen($m[0]);
+        }
+
+        if ($offset !== $length || $separator === '.') {
+            $parts = array($identifier);
+        }
+
+        foreach ($parts as $i => $part) {
+            $parts[$i] = '`' . str_replace('`', '``', $part) . '`';
+        }
+
+        return implode('.', $parts);
+    }
+
+    /**
+     * Quote a table name, adding the table prefix unless the name is schema qualified
+     * (the same rule get() applies).
+     *
+     * @param mixed $table
+     *
+     * @return string
+     * @throws Exception
+     */
+    protected function _quoteTableName($table)
+    {
+        if (is_string($table) && strpos($table, '.') === false && self::$prefix !== null && self::$prefix !== '') {
+            $quoted = strlen($table) > 2 && $table[0] === '`' && substr($table, -1) === '`';
+            $table = self::$prefix . ($quoted ? substr($table, 1, -1) : $table);
+        }
+
+        return $this->_quoteIdentifier($table);
+    }
+
+    /**
+     * Pattern for one plain column reference: name, table.name or schema.table.name,
+     * each part optionally quoted with backticks.
+     */
+    const IDENTIFIER_PATTERN = '(?:[A-Za-z0-9_$\x80-\xff]+|`[^`\x00]+`)(?:\s*\.\s*(?:[A-Za-z0-9_$\x80-\xff]+|`[^`\x00]+`)){0,2}';
+
+    /**
+     * Validate what orderBy() / groupBy() were given.
+     *
+     * A string has to be a plain column reference (or a comma separated list of them).
+     * It used to be "sanitised" by a character filter that let nearly everything through,
+     * including whole subqueries, which made a sort or group parameter taken from the
+     * request a way to read other tables. Anything richer than a column name now has to
+     * be passed as $db->func('...'), which only application code can produce.
+     *
+     * @param mixed  $field
+     * @param string $method Name of the calling method, for the error message.
+     *
+     * @return string
+     * @throws Exception
+     */
+    protected function _sortExpression($field, $method)
+    {
+        if ($field instanceof MysqliDbExpression && $field->type === MysqliDbExpression::FUNC) {
+            if (!empty($field->params)) {
+                throw $this->_abortBuild(new Exception($method . '(): bind parameters are not supported here'));
+            }
+            return $field->sql;
+        }
+
+        if (is_string($field)) {
+            $field = trim($field);
+
+            if (preg_match('/^rand\s*\(\s*\)$/i', $field)) {
+                return $field;
+            }
+
+            if (preg_match('/^' . self::IDENTIFIER_PATTERN . '(?:\s*,\s*' . self::IDENTIFIER_PATTERN . ')*$/D', $field)) {
+                return $field;
+            }
+        }
+
+        throw $this->_abortBuild(new Exception(
+            $method . '(): only plain column names are accepted as a string. '
+                . 'Wrap an SQL expression in $db->func(), e.g. ' . $method . "(\$db->func('LENGTH(name)'))."
+        ));
     }
 
     /**
@@ -1773,7 +2072,7 @@ class MysqliDb
         $this->_query = $operation . " " . implode(' ', $this->_queryOptions) . " INTO " . self::$prefix . $tableName;
         $stmt = $this->_buildQuery(null, $insertData);
         $status = $this->_executeStatement($stmt);
-        $haveOnDuplicate = !empty ($this->_updateColumns);
+        $haveOnDuplicate = !empty($this->_updateColumns);
 
         $affectedRows = $stmt->affected_rows;
         $insertId = $stmt->insert_id;
@@ -1811,14 +2110,21 @@ class MysqliDb
     protected function _buildQuery($numRows = null, $tableData = null)
     {
         $this->_clearStatementError();
-        $this->_buildJoin();
-        $this->_buildInsertQuery($tableData);
-        $this->_buildCondition('WHERE', $this->_where);
-        $this->_buildGroupBy();
-        $this->_buildCondition('HAVING', $this->_having);
-        $this->_buildOrderBy();
-        $this->_buildLimit($numRows);
-        $this->_buildOnDuplicate($tableData);
+
+        try {
+            $this->_buildJoin();
+            $this->_buildInsertQuery($tableData);
+            $this->_buildCondition('WHERE', $this->_where);
+            $this->_buildGroupBy();
+            $this->_buildCondition('HAVING', $this->_having);
+            $this->_buildOrderBy();
+            $this->_buildLimit($numRows);
+            $this->_buildOnDuplicate($tableData);
+        } catch (Exception $e) {
+            // A query that cannot be built is abandoned as a whole. Leaving its
+            // conditions in place would attach them to the next query on this object.
+            throw $this->_abortBuild($e);
+        }
 
         if ($this->_forUpdate) {
             $this->_query .= ' FOR UPDATE';
@@ -1887,10 +2193,10 @@ class MysqliDb
             if ($this->_nestJoin && $field->table != $this->_tableName) {
                 $field->table = substr($field->table, strlen(self::$prefix));
                 $row[$field->table][$field->name] = null;
-                $parameters[] = & $row[$field->table][$field->name];
+                $parameters[] = &$row[$field->table][$field->name];
             } else {
                 $row[$field->name] = null;
-                $parameters[] = & $row[$field->name];
+                $parameters[] = &$row[$field->name];
             }
         }
 
@@ -1908,10 +2214,10 @@ class MysqliDb
 
         while ($stmt->fetch()) {
             if ($this->returnType == 'object') {
-                $result = new stdClass ();
+                $result = new stdClass();
                 foreach ($row as $key => $val) {
                     if (is_array($val)) {
-                        $result->$key = new stdClass ();
+                        $result->$key = new stdClass();
                         foreach ($val as $k => $v) {
                             $result->$key->$k = $v;
                         }
@@ -1947,8 +2253,7 @@ class MysqliDb
                     $res = new ArrayIterator($result);
                     $res->seek($res->count() - 1);
                     $results[$mapKey] = $res->current();
-                }
-                else $results[$mapKey] = count($row) > 2 ? $result : end($result);
+                } else $results[$mapKey] = count($row) > 2 ? $result : end($result);
             } else {
                 array_push($results, $result);
             }
@@ -1999,12 +2304,12 @@ class MysqliDb
 
             $value = $tableData[$column];
 
+            // Column names come from array keys, which applications routinely fill from
+            // request data. They are always emitted as quoted identifiers.
+            $quotedColumn = $this->_quoteIdentifier($column);
+
             if (!$isInsert) {
-                if(strpos($column,'.')===false) {
-                    $this->_query .= "`" . $column . "` = ";
-                } else {
-                    $this->_query .= str_replace('.','.`',$column) . "` = ";
-                }
+                $this->_query .= $quotedColumn . " = ";
             }
 
             // Subquery value
@@ -2013,36 +2318,39 @@ class MysqliDb
                 continue;
             }
 
-            // Simple value
-            if (!is_array($value)) {
-                $this->_bindParam($value);
-                $this->_query .= '?, ';
+            // SQL the developer asked for through func(), now(), inc(), dec() or not()
+            if ($value instanceof MysqliDbExpression) {
+                switch ($value->type) {
+                    case MysqliDbExpression::INCREMENT:
+                        $this->_query .= $quotedColumn . $value->sql . ", ";
+                        break;
+                    case MysqliDbExpression::FUNC:
+                        $this->_query .= $value->sql . ", ";
+                        if (!empty($value->params)) {
+                            $this->_bindParams($value->params);
+                        }
+                        break;
+                    case MysqliDbExpression::NEGATE:
+                        $this->_query .= "!" . ($value->sql === '' ? $quotedColumn : $this->_quoteIdentifier($value->sql)) . ", ";
+                        break;
+                    default:
+                        throw new Exception("Wrong operation");
+                }
                 continue;
             }
 
-            // Function value
-            $key = key($value);
-            $val = $value[$key];
-            switch ($key) {
-                case '[I]':
-                    $this->_query .= $column . $val . ", ";
-                    break;
-                case '[F]':
-                    $this->_query .= $val[0] . ", ";
-                    if (!empty($val[1])) {
-                        $this->_bindParams($val[1]);
-                    }
-                    break;
-                case '[N]':
-                    if ($val == null) {
-                        $this->_query .= "!" . $column . ", ";
-                    } else {
-                        $this->_query .= "!" . $val . ", ";
-                    }
-                    break;
-                default:
-                    throw new Exception("Wrong operation");
+            // A plain array is never SQL. It used to be: array('[F]' => ...) and friends
+            // were inlined verbatim, and a decoded JSON body can contain exactly that.
+            if (is_array($value)) {
+                throw new Exception(
+                    "An array was given as the value of column '" . $column . "'. Use \$db->func(), "
+                        . "\$db->now(), \$db->inc(), \$db->dec() or \$db->not() for SQL expressions."
+                );
             }
+
+            // Simple value
+            $this->_bindParam($value);
+            $this->_query .= '?, ';
         }
         $this->_query = rtrim($this->_query, ', ');
     }
@@ -2059,7 +2367,8 @@ class MysqliDb
         if (is_array($this->_updateColumns) && !empty($this->_updateColumns)) {
             $this->_query .= " ON DUPLICATE KEY UPDATE ";
             if ($this->_lastInsertId) {
-                $this->_query .= $this->_lastInsertId . "=LAST_INSERT_ID (" . $this->_lastInsertId . "), ";
+                $idColumn = $this->_quoteIdentifier($this->_lastInsertId);
+                $this->_query .= $idColumn . "=LAST_INSERT_ID (" . $idColumn . "), ";
             }
 
             foreach ($this->_updateColumns as $key => $val) {
@@ -2093,8 +2402,8 @@ class MysqliDb
         $isInsert = (bool) preg_match('/^\s*(INSERT|REPLACE)\b/i', $this->_query);
         $dataColumns = array_keys($tableData);
         if ($isInsert) {
-            if (isset ($dataColumns[0]))
-                $this->_query .= ' (`' . implode('`, `', $dataColumns) . '`) ';
+            if (isset($dataColumns[0]))
+                $this->_query .= ' (' . implode(', ', array_map(array($this, '_quoteIdentifier'), $dataColumns)) . ') ';
             $this->_query .= ' VALUES (';
         } else {
             $this->_query .= " SET ";
@@ -2123,9 +2432,9 @@ class MysqliDb
         $this->_query .= ' ' . $operator;
 
         foreach ($conditions as $cond) {
-            list ($concat, $varName, $operator, $val) = $cond;
+            list($concat, $varName, $operator, $val) = $cond;
             $this->_query .= " " . $concat . " " . $varName;
-            $this->conditionToSql($operator, $val);
+            $this->conditionToSql($operator, $val, $varName);
         }
     }
 
@@ -2218,6 +2527,16 @@ class MysqliDb
         }
 
         if ($mysqli->errno === 2006 && $this->autoReconnect === true && $this->autoReconnectCount === 0) {
+            if ($this->_transaction_in_progress || $this->_tablesLocked) {
+                $this->_connectionLostMidSession();
+                $this->reset();
+                throw new Exception(
+                    'MySQL server has gone away while a transaction or table lock was open. '
+                        . 'The server has rolled the transaction back and released the locks; nothing was committed.',
+                    2006
+                );
+            }
+
             $this->connect($this->defConnectionName);
             $this->autoReconnectCount++;
             return $this->_prepareQuery();
@@ -2225,8 +2544,16 @@ class MysqliDb
 
         $error = $this->_describeMysqliError($mysqli->error);
         $errno = $mysqli->errno;
+        // Keep the statement available to the developer through getLastQuery() rather
+        // than in the exception message, which applications often show or log verbatim.
+        $this->_lastQuery = $query;
         $this->reset();
-        throw new Exception(sprintf('%s query: %s', $error, $query), $errno);
+
+        if ($error === '') {
+            $error = 'The query could not be prepared';
+        }
+
+        throw new Exception($this->includeQueryInErrors ? sprintf('%s query: %s', $error, $query) : $error, $errno);
     }
 
     /**
@@ -2297,7 +2624,7 @@ class MysqliDb
         // The old PHP 5.3 version guard here was dead code on any supported runtime.
         $refs = array();
         foreach ($arr as $key => $value) {
-            $refs[$key] = & $arr[$key];
+            $refs[$key] = &$arr[$key];
         }
 
         return $refs;
@@ -2335,6 +2662,12 @@ class MysqliDb
             if ($val === null) {
                 $val = 'NULL';
             }
+            if (is_bool($val)) {
+                $val = (int) $val;
+            }
+            // The result is for reading, not for running, but a value must still not be
+            // able to close its own quotes and make the string look like a different query.
+            $val = strtr((string) $val, array("\\" => "\\\\", "'" => "\\'", "\0" => "\\0"));
             $newStr .= substr($str, 0, $pos) . "'" . $val . "'";
             $str = substr($str, $pos + 1);
         }
@@ -2371,7 +2704,8 @@ class MysqliDb
      *
      * @return int
      */
-    public function getLastErrno() {
+    public function getLastErrno()
+    {
         return $this->_stmtErrno;
     }
 
@@ -2388,7 +2722,8 @@ class MysqliDb
         }
 
         array_shift($this->_bindParams);
-        $val = Array('query' => $this->_query,
+        $val = array(
+            'query' => $this->_query,
             'params' => $this->_bindParams,
             'alias' => isset($this->connectionsSettings[$this->defConnectionName]) ? $this->connectionsSettings[$this->defConnectionName]['host'] : null
         );
@@ -2412,7 +2747,7 @@ class MysqliDb
      */
     public function interval($diff, $func = "NOW()")
     {
-        $types = Array("s" => "second", "m" => "minute", "h" => "hour", "d" => "day", "M" => "month", "Y" => "year");
+        $types = array("s" => "second", "m" => "minute", "h" => "hour", "d" => "day", "M" => "month", "Y" => "year");
         $incr = '+';
         $items = '';
         $type = 'd';
@@ -2448,12 +2783,12 @@ class MysqliDb
      *                     Default null;
      * @param string $func Initial date
      *
-     * @return array
+     * @return MysqliDbExpression
      * @throws Exception
      */
     public function now($diff = null, $func = "NOW()")
     {
-        return array("[F]" => Array($this->interval($diff, $func)));
+        return new MysqliDbExpression(MysqliDbExpression::FUNC, $this->interval($diff, $func));
     }
 
     /**
@@ -2462,14 +2797,14 @@ class MysqliDb
      * @param int $num increment by int or float. 1 by default
      *
      * @throws Exception
-     * @return array
+     * @return MysqliDbExpression
      */
     public function inc($num = 1)
     {
         if (!is_numeric($num)) {
             throw new Exception('Argument supplied to inc must be a number');
         }
-        return array("[I]" => "+" . $num);
+        return new MysqliDbExpression(MysqliDbExpression::INCREMENT, "+" . $num);
     }
 
     /**
@@ -2477,7 +2812,7 @@ class MysqliDb
      *
      * @param int $num increment by int or float. 1 by default
      *
-     * @return array
+     * @return MysqliDbExpression
      * @throws Exception
      */
     public function dec($num = 1)
@@ -2485,7 +2820,7 @@ class MysqliDb
         if (!is_numeric($num)) {
             throw new Exception('Argument supplied to dec must be a number');
         }
-        return array("[I]" => "-" . $num);
+        return new MysqliDbExpression(MysqliDbExpression::INCREMENT, "-" . $num);
     }
 
     /**
@@ -2493,11 +2828,11 @@ class MysqliDb
      *
      * @param string $col column name. null by default
      *
-     * @return array
+     * @return MysqliDbExpression
      */
     public function not($col = null)
     {
-        return array("[N]" => (string)$col);
+        return new MysqliDbExpression(MysqliDbExpression::NEGATE, (string) $col);
     }
 
     /**
@@ -2506,11 +2841,15 @@ class MysqliDb
      * @param string $expr user function body
      * @param array  $bindParams
      *
-     * @return array
+     * @return MysqliDbExpression
      */
     public function func($expr, $bindParams = null)
     {
-        return array("[F]" => array($expr, $bindParams));
+        return new MysqliDbExpression(
+            MysqliDbExpression::FUNC,
+            (string) $expr,
+            is_array($bindParams) ? array_values($bindParams) : array()
+        );
     }
 
     /**
@@ -2532,21 +2871,82 @@ class MysqliDb
      */
     public function copy()
     {
-        // mysqli handles are not serialisable, so they are dropped before the deep copy
-        // rather than after it. Doing it the other way round threw
-        // "Serialization of 'mysqli' is not allowed" for any connected instance.
-        $connections = $this->_mysqli;
-        $this->_mysqli = array();
+        // __serialize() leaves the mysqli handles out (they are not serialisable) and,
+        // unless told otherwise, the passwords too. A copy has to be able to reconnect,
+        // so the passwords are kept for this one in-process round trip.
+        $this->_serializeCredentials = true;
 
         try {
             $copy = unserialize(serialize($this));
         } finally {
-            $this->_mysqli = $connections;
+            $this->_serializeCredentials = false;
         }
 
         $copy->_mysqli = array();
 
         return $copy;
+    }
+
+    /**
+     * Serialised form of the object.
+     *
+     * Connection handles are never included. Passwords are left out as well, so that an
+     * instance which ends up in a session, a cache or a log line does not carry database
+     * credentials with it. An unserialised instance therefore needs its connection added
+     * again with addConnection() before it can run a query.
+     *
+     * @return array
+     */
+    public function __serialize(): array
+    {
+        $data = get_object_vars($this);
+        $data['_mysqli'] = array();
+        $data['_lastMysqliException'] = null;
+
+        if (!$this->_serializeCredentials) {
+            foreach ($data['connectionsSettings'] as $name => $settings) {
+                if (is_array($settings) && array_key_exists('password', $settings)) {
+                    $data['connectionsSettings'][$name]['password'] = null;
+                }
+            }
+        }
+
+        $data['_serializeCredentials'] = false;
+
+        return $data;
+    }
+
+    /**
+     * @param array $data
+     *
+     * @return void
+     */
+    public function __unserialize(array $data): void
+    {
+        foreach ($data as $property => $value) {
+            if (is_string($property) && property_exists($this, $property)) {
+                $this->$property = $value;
+            }
+        }
+    }
+
+    /**
+     * What var_dump() and print_r() show. Passwords are masked so that a debug dump of
+     * the object (or of anything holding it) does not print database credentials.
+     *
+     * @return array
+     */
+    public function __debugInfo()
+    {
+        $data = get_object_vars($this);
+
+        foreach ($data['connectionsSettings'] as $name => $settings) {
+            if (is_array($settings) && !empty($settings['password'])) {
+                $data['connectionsSettings'][$name]['password'] = '***';
+            }
+        }
+
+        return $data;
     }
 
     /**
@@ -2655,7 +3055,7 @@ class MysqliDb
         $line = isset($caller["line"]) ? $caller["line"] : 0;
 
         return __CLASS__ . "->" . $function . "() >>  file \"" .
-        str_replace($this->traceStripPrefix, '', $file) . "\" line #" . $line . " ";
+            str_replace($this->traceStripPrefix, '', $file) . "\" line #" . $line . " ";
     }
 
     /**
@@ -2668,7 +3068,7 @@ class MysqliDb
      */
     public function tableExists($tables)
     {
-        $tables = !is_array($tables) ? Array($tables) : $tables;
+        $tables = !is_array($tables) ? array($tables) : $tables;
         $count = count($tables);
         if ($count == 0) {
             return false;
@@ -2710,7 +3110,8 @@ class MysqliDb
      * @return array
      * @throws Exception
      */
-    public function paginate ($table, $page, $fields = null) {
+    public function paginate($table, $page, $fields = null)
+    {
         $pageLimit = (int) $this->pageLimit;
         if ($pageLimit < 1) {
             throw new Exception('pageLimit must be a positive integer, got ' . $this->pageLimit);
@@ -2718,7 +3119,7 @@ class MysqliDb
 
         $page = max(1, (int) $page);
         $offset = $pageLimit * ($page - 1);
-        $res = $this->withTotalCount()->get ($table, Array ($offset, $pageLimit), $fields);
+        $res = $this->withTotalCount()->get($table, array($offset, $pageLimit), $fields);
         $this->totalPages = (int) ceil($this->totalCount / $pageLimit);
         return $res;
     }
@@ -2737,9 +3138,10 @@ class MysqliDb
      *
      * @return $this
      */
-    public function joinWhere($whereJoin, $whereProp, $whereValue = 'DBNULL', $operator = '=', $cond = 'AND')
+    public function joinWhere($whereJoin, $whereProp, $whereValue = new MysqliDbNoValue(), $operator = '=', $cond = 'AND')
     {
-        $this->_joinAnd[self::$prefix . $whereJoin][] = Array ($cond, $whereProp, $operator, $whereValue);
+        $cond = $this->_checkConjunction($cond);
+        $this->_joinAnd[self::$prefix . $whereJoin][] = array($cond, $whereProp, $operator, $whereValue);
         return $this;
     }
 
@@ -2755,7 +3157,7 @@ class MysqliDb
      *
      * @return $this
      */
-    public function joinOrWhere($whereJoin, $whereProp, $whereValue = 'DBNULL', $operator = '=', $cond = 'AND')
+    public function joinOrWhere($whereJoin, $whereProp, $whereValue = new MysqliDbNoValue(), $operator = '=', $cond = 'AND')
     {
         return $this->joinWhere($whereJoin, $whereProp, $whereValue, $operator, 'OR');
     }
@@ -2763,28 +3165,29 @@ class MysqliDb
     /**
      * Abstraction method that will build an JOIN part of the query
      */
-    protected function _buildJoin () {
-        if (empty ($this->_join))
+    protected function _buildJoin()
+    {
+        if (empty($this->_join))
             return;
 
         foreach ($this->_join as $data) {
-            list ($joinType,  $joinTable, $joinCondition) = $data;
+            list($joinType,  $joinTable, $joinCondition) = $data;
 
-            if (is_object ($joinTable))
-                $joinStr = $this->_buildPair ("", $joinTable);
+            if (is_object($joinTable))
+                $joinStr = $this->_buildPair("", $joinTable);
             else
                 $joinStr = $joinTable;
 
-            $this->_query .= " " . $joinType. " JOIN " . $joinStr .
+            $this->_query .= " " . $joinType . " JOIN " . $joinStr .
                 (false !== stripos($joinCondition, 'using') ? " " : " on ")
                 . $joinCondition;
 
             // Add join and query
             if (!empty($this->_joinAnd) && isset($this->_joinAnd[$joinStr])) {
-                foreach($this->_joinAnd[$joinStr] as $join_and_cond) {
-                    list ($concat, $varName, $operator, $val) = $join_and_cond;
-                    $this->_query .= " " . $concat ." " . $varName;
-                    $this->conditionToSql($operator, $val);
+                foreach ($this->_joinAnd[$joinStr] as $join_and_cond) {
+                    list($concat, $varName, $operator, $val) = $join_and_cond;
+                    $this->_query .= " " . $concat . " " . $varName;
+                    $this->conditionToSql($operator, $val, $varName);
                 }
             }
         }
@@ -2796,49 +3199,238 @@ class MysqliDb
      * @param  String       $operator The where constraint operator
      * @param  String|array $val      The where constraint value
      */
-    private function conditionToSql($operator, $val) {
-        switch (strtolower ((string) $operator)) {
+    private function conditionToSql($operator, $val, $varName = '')
+    {
+        $operator = $this->_checkOperator($operator);
+
+        switch (strtolower($operator)) {
             case 'not in':
             case 'in':
-                if (is_object ($val)) {
+                if (is_object($val)) {
                     // A subquery goes in directly: wrapping it in a second pair of
                     // parentheses turns it into a scalar subquery, and MySQL then fails
                     // with "Subquery returns more than 1 row" as soon as it matches more
                     // than one row.
-                    $this->_query .= ' ' . $operator . ' ' . $this->_buildSubQueryExpression ($val) . ' ';
+                    $this->_query .= ' ' . $operator . ' ' . $this->_buildSubQueryExpression($val) . ' ';
                     break;
                 }
 
-                $comparison = ' ' . $operator. ' (';
-                foreach ((array) $val as $v) {
+                $values = array_values((array) $val);
+                if (count($values) === 0)
+                    throw new Exception($operator . ' needs at least one value');
+
+                $comparison = ' ' . $operator . ' (';
+                foreach ($values as $v) {
                     $comparison .= ' ?,';
-                    $this->_bindParam ($v);
+                    $this->_bindParam($v);
                 }
-                $this->_query .= rtrim($comparison, ',').' ) ';
+                $this->_query .= rtrim($comparison, ',') . ' ) ';
                 break;
             case 'not between':
             case 'between':
+                if (!is_array($val) || count($val) !== 2)
+                    throw new Exception($operator . ' needs an array of exactly two values');
                 $this->_query .= " $operator ? AND ? ";
-                $this->_bindParams ($val);
+                $this->_bindParams(array_values($val));
                 break;
             case 'not exists':
             case 'exists':
                 // Same reasoning as IN: an alias after the closing parenthesis is a
                 // syntax error here.
-                $this->_query .= ' ' . $operator . ' ' . $this->_buildSubQueryExpression ($val) . ' ';
+                $this->_query .= ' ' . $operator . ' ' . $this->_buildSubQueryExpression($val) . ' ';
                 break;
             default:
-                if (is_array ($val))
+                if ($val instanceof MysqliDbNoValue)
+                    // No value was passed at all: $varName is a complete raw condition.
+                    break;
+
+                if (is_array($val)) {
                     // Bind values for a raw condition that already carries its own
                     // placeholders, e.g. where('(id = ? or id = ?)', Array(6, 2)).
-                    $this->_bindParams ($val);
-                else if ($val === null)
+                    // Without placeholders the values would be bound to nothing and the
+                    // condition would collapse to a bare column name, which MySQL reads
+                    // as "column is truthy".
+                    if (count($val) === 0 || substr_count((string) $varName, '?') === 0)
+                        throw new Exception('An array value needs an IN or BETWEEN operator, or a condition that carries its own ? placeholders');
+                    $this->_bindParams($val);
+                } else if ($val === null)
                     // NB: the leading space was missing here, which produced
                     // "columnIS NOT NULL" for join conditions.
                     $this->_query .= ' ' . $operator . " NULL";
-                else if ($val !== 'DBNULL')
-                    $this->_query .= $this->_buildPair ($operator, $val);
+                else
+                    $this->_query .= $this->_buildPair($operator, $val);
         }
+    }
+
+    /**
+     * Comparison operators the condition builders will emit. Anything else is refused:
+     * the operator is concatenated into the query, so it must never be free text.
+     *
+     * @var string[]
+     */
+    private static $_allowedOperators = array(
+        '',
+        '=',
+        '!=',
+        '<>',
+        '<',
+        '<=',
+        '>',
+        '>=',
+        '<=>',
+        'LIKE',
+        'NOT LIKE',
+        'LIKE BINARY',
+        'NOT LIKE BINARY',
+        'REGEXP',
+        'NOT REGEXP',
+        'RLIKE',
+        'NOT RLIKE',
+        'REGEXP BINARY',
+        'NOT REGEXP BINARY',
+        'SOUNDS LIKE',
+        'IN',
+        'NOT IN',
+        'BETWEEN',
+        'NOT BETWEEN',
+        'EXISTS',
+        'NOT EXISTS',
+        'IS',
+        'IS NOT',
+        '&',
+        '|',
+        '^',
+    );
+
+    /**
+     * Validate a comparison operator against the allow list.
+     *
+     * @param mixed $operator
+     *
+     * @return string The operator with its whitespace normalised, in its original case.
+     * @throws Exception
+     */
+    private function _checkOperator($operator)
+    {
+        if (!is_string($operator)) {
+            throw new Exception('The comparison operator must be a string, got ' . gettype($operator));
+        }
+
+        $operator = trim(preg_replace('/\s+/', ' ', $operator));
+        $upper = strtoupper($operator);
+
+        if (
+            in_array($upper, self::$_allowedOperators, true)
+            || preg_match('/^(=|!=|<>|<|<=|>|>=) (ANY|ALL|SOME)$/', $upper)
+        ) {
+            return $operator;
+        }
+
+        throw new Exception('Unsupported comparison operator: ' . substr($operator, 0, 32));
+    }
+
+    /**
+     * Validate the AND / OR keyword that joins two conditions.
+     *
+     * @param mixed $cond
+     *
+     * @return string
+     * @throws Exception
+     */
+    private function _checkConjunction($cond)
+    {
+        $upper = strtoupper(trim((string) $cond));
+
+        if ($upper !== '' && $upper !== 'AND' && $upper !== 'OR') {
+            throw $this->_abortBuild(new Exception('Conditions can only be joined with AND or OR'));
+        }
+
+        return $upper === '' ? '' : (string) $cond;
+    }
+
+    /**
+     * Decide what an array passed as a where()/having() value means.
+     *
+     * A string-keyed array used to be read as array(operator => value). Request data can
+     * produce exactly that shape (?token[<>]=x), which let a visitor pick the operator, so
+     * the form is now opt-in through $allowOperatorInValue.
+     *
+     * @param mixed  $value
+     * @param mixed  $operator
+     * @param string $method Name of the calling method, for the error message.
+     *
+     * @return array [value, operator]
+     * @throws Exception
+     */
+    private function _operatorFromValue($value, $operator, $method)
+    {
+        if (!is_array($value) || ($key = key($value)) === null || is_int($key)) {
+            return array($value, $operator);
+        }
+
+        if ($this->allowOperatorInValue) {
+            return array($value[$key], $key);
+        }
+
+        $upper = is_string($operator) ? strtoupper(trim(preg_replace('/\s+/', ' ', $operator))) : '';
+        if (in_array($upper, array('IN', 'NOT IN', 'BETWEEN', 'NOT BETWEEN'), true)) {
+            // A list that merely happens to have string keys.
+            return array(array_values($value), $operator);
+        }
+
+        throw $this->_abortBuild(new Exception(
+            $method . '(): an array with string keys is not accepted as a value. Pass the operator as '
+                . "the third argument, e.g. where('id', 50, '>='), or set \$db->allowOperatorInValue = true "
+                . 'to restore the array(operator => value) form.'
+        ));
+    }
+
+    /**
+     * The marker where(), having() and joinWhere() use for "no value given".
+     *
+     * For wrapper code that forwards its own optional arguments to those methods.
+     *
+     * @return MysqliDbNoValue
+     */
+    public static function noValue()
+    {
+        return new MysqliDbNoValue();
+    }
+
+    /**
+     * Bookkeeping for a connection that died while a transaction or table lock was open.
+     *
+     * The server has already rolled back and unlocked. Reconnecting and carrying on would
+     * run the rest of the "transaction" in autocommit mode, committing half of it, so the
+     * caller throws instead and this only clears the stale state.
+     *
+     * @return void
+     */
+    protected function _connectionLostMidSession()
+    {
+        $this->_transaction_in_progress = false;
+        $this->_tablesLocked = false;
+        unset($this->_mysqli[$this->defConnectionName]);
+    }
+
+    /**
+     * Drop the query that was being built and hand the exception back to be thrown.
+     *
+     * A builder call that fails must not leave its earlier conditions behind, or they
+     * would silently attach themselves to the next query run on this object.
+     *
+     * @param Exception $e
+     *
+     * @return Exception
+     */
+    protected function _abortBuild(Exception $e)
+    {
+        $trace = $this->traceEnabled;
+        $this->traceEnabled = false;
+        $this->reset();
+        $this->traceEnabled = $trace;
+
+        return $e;
     }
 }
 
