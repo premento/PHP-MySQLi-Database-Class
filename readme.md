@@ -29,14 +29,6 @@ MysqliDb -- Simple MySQLi wrapper and object mapper with prepared statements
 **[Requirements](#requirements)**  
 **[Running the tests](#running-the-tests)**  
 
-## Support Me
-
-This software is developed during my free time and I will be glad if somebody will support me.
-
-Everyone's time should be valuable, so please consider donating.
-
-[Donate with paypal](https://www.paypal.com/cgi-bin/webscr?cmd=_donations&business=a%2ebutenka%40gmail%2ecom&lc=DO&item_name=mysqlidb&currency_code=USD&bn=PP%2dDonationsBF%3abtn_donateCC_LG%2egif%3aNonHosted)
-
 ### Requirements
 * PHP 8.3 or newer, up to and including PHP 8.6
 * The `mysqli` extension
@@ -68,7 +60,7 @@ composer require premento/mysqli-database-class
 ```
 
 ### Initialization
-Simple initialization with utf8 charset set by default:
+Simple initialization with utf8mb4 charset set by default:
 ```php
 $db = new MysqliDb ('host', 'username', 'password', 'databaseName');
 ```
@@ -82,10 +74,11 @@ $db = new MysqliDb (Array (
                 'db'=> 'databaseName',
                 'port' => 3306,
                 'prefix' => 'my_',
-                'charset' => 'utf8'));
+                'charset' => 'utf8mb4'));
 ```
 table prefix, port and database charset params are optional.
-If no charset should be set charset, set it to null
+If no charset should be set charset, set it to null. A charset the server refuses is
+reported as an exception instead of leaving the connection on the server default.
 
 Also it is possible to reuse already connected mysqli object:
 ```php
@@ -422,6 +415,12 @@ search/replaced, so the following are left untouched:
 * names that already begin with the prefix, so a query written with the prefix in it is
   not prefixed twice.
 
+Every table of a comma separated list (`FROM users u, orders o`) gets the prefix.
+
+The prefix is a naming convenience, not an access boundary: it is one static value shared
+by every `MysqliDb` instance, and schema qualified names bypass it by design. Do not rely
+on it to keep tenants apart.
+
 ```php
 $db->setPrefix ('my_');
 $db->rawQuery ("SELECT * FROM users WHERE note = 'update me'");
@@ -514,15 +513,18 @@ $results = $db->get ('users');
 
 ```php
 $db->where ('id', 50, ">=");
-// or $db->where ('id', Array ('>=' => 50));
 $results = $db->get ('users');
 // Gives: SELECT * FROM users WHERE id >= 50;
 ```
 
+The operator has to be one of `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `<=>`, `LIKE`,
+`NOT LIKE`, `REGEXP`, `NOT REGEXP`, `RLIKE`, `SOUNDS LIKE`, `IN`, `NOT IN`, `BETWEEN`,
+`NOT BETWEEN`, `EXISTS`, `NOT EXISTS`, `IS`, `IS NOT`, `&`, `|`, `^`, or a comparison
+followed by `ANY` / `ALL` / `SOME`. Anything else throws.
+
 BETWEEN / NOT BETWEEN:
 ```php
 $db->where('id', Array (4, 20), 'BETWEEN');
-// or $db->where ('id', Array ('BETWEEN' => Array(4, 20)));
 
 $results = $db->get('users');
 // Gives: SELECT * FROM users WHERE id BETWEEN 4 AND 20
@@ -531,7 +533,6 @@ $results = $db->get('users');
 IN / NOT IN:
 ```php
 $db->where('id', Array(1, 5, 27, -1, 'd'), 'IN');
-// or $db->where('id', Array( 'IN' => Array(1, 5, 27, -1, 'd') ) );
 
 $results = $db->get('users');
 // Gives: SELECT * FROM users WHERE id IN (1, 5, 27, -1, 'd');
@@ -574,18 +575,34 @@ $res = $db->get ("users");
 // Gives: SELECT * FROM users WHERE (id = 6 or id = 2) and login='mike';
 ```
 
-**How an array value is interpreted.** `where()` and `having()` treat an array value one
-of two ways, decided by its first key:
+**How an array value is interpreted.** An array is only accepted as a `where()` /
+`having()` value in two situations:
 
-| Value | Meaning |
+| Call | Meaning |
 | --- | --- |
-| `Array ('>=' => 50)` — string key | operator and value, i.e. `id >= 50` |
-| `Array (6, 2)` — numeric key | bind values for placeholders you wrote yourself |
+| `where ('id', Array (1, 2), 'IN')`, `where ('id', Array (4, 20), 'BETWEEN')` | the list the operator needs |
+| `where ('(id = ? or id = ?)', Array (6, 2))` | bind values for placeholders you wrote yourself |
 
-So `where ('id', Array ('>=' => 50))` compares, while `where ('(id = ? or id = ?)',
-Array (6, 2))` fills in the two `?` in the condition. Pass an explicit operator
-(`where ('id', Array (1, 2), 'IN')`) whenever a numerically indexed array should be
-compared rather than bound.
+Any other array throws. In particular an array with string keys is refused, and so is a
+list passed to a condition that has no `?` in it: both shapes can arrive straight from
+request data (`?id[<>]=1`, `?id[]=1`, or a JSON body) and would otherwise change the
+query instead of being compared.
+
+The older `Array (operator => value)` spelling, e.g. `where ('id', Array ('>=' => 50))`,
+is still available but off by default. Turn it on with
+
+```php
+$db->allowOperatorInValue = true;
+```
+
+only if every value you pass to `where()` / `having()` is a scalar or an array built by
+your own code. With it on, a value taken directly from `$_GET`, `$_POST` or decoded JSON
+lets the visitor choose the comparison operator.
+
+**Values are always data.** A value is bound, never interpreted: the string `'DBNULL'`,
+which used to mean "no value", is now compared like any other string. Leave the second
+argument out for a raw condition (`$db->where ("id != companyId")`). Wrapper code that
+forwards optional arguments can pass `MysqliDb::noValue()`.
 
 
 Find the total number of rows matched. Simple pagination example:
@@ -660,6 +677,18 @@ $db->orderBy("RAND ()");
 $results = $db->get('users');
 // Gives: SELECT * FROM users ORDER BY id ASC,login DESC, RAND ();
 ```
+
+As a string, `orderBy()` and `groupBy()` accept only column names (`id`, `u.login`,
+`` `users`.id ``, or a comma separated list of them) and `RAND ()`. Anything else throws.
+Wrap an SQL expression in `func()`, which only your own code can produce:
+
+```php
+$db->orderBy($db->func("LENGTH(name)"), "desc");
+$db->groupBy($db->func("YEAR(createdAt)"));
+```
+
+A column name taken from the request is still the visitor's choice of column. Check it
+against the list of columns you are willing to sort by before passing it on.
 
 Order by values example:
 ```php
@@ -823,7 +852,7 @@ deprecated as of PHP 8.4. It returns `false` for a connection that is establishe
 longer usable, and throws when no connection can be made at all.
 
 Get last executed SQL query:
-Please note that this method returns the SQL query only for debugging purposes as its execution most likely will fail due to missing quotes around char variables.
+Please note that this method returns the SQL query only for debugging purposes. Bound values are written into it for readability, so it can contain passwords and other secrets: do not log it in production and do not execute it.
 ```php
     $db->get('users');
     echo "Last executed query was ". $db->getLastQuery();
@@ -870,6 +899,32 @@ else
 The recorded error is cleared when the next query starts, so `getLastError()` and
 `getLastErrno()` always describe the most recent query and never a stale failure from an
 earlier one.
+
+When a statement cannot be prepared the exception carries MySQL's error message but not
+the SQL text, since exception messages often end up on screen or in logs. The failed
+statement is available from `$db->getLastQuery()`. To have it appended to the message
+while developing:
+
+```php
+$db->includeQueryInErrors = true;
+```
+
+### Security notes
+* Values are bound as parameters. Column names (the keys of the array given to `insert()`,
+  `update()` and `onDuplicate()`) are quoted as identifiers, so a hostile key cannot change
+  the statement. It can still name a real column: pass only the keys you expect rather
+  than `$_POST` as a whole.
+* SQL expressions inside data are `MysqliDbExpression` objects, created by `func()`,
+  `now()`, `inc()`, `dec()` and `not()`. A plain array as a column value throws.
+* Table names given to `get()`, `insert()`, `update()`, `delete()` and `join()`, the
+  column list of `get()`, the first argument of `where()` / `having()` and join
+  conditions are written into the query as they are. Never build them from request data.
+* `serialize()` on a `MysqliDb` object leaves out the connection handles and passwords,
+  and `var_dump()` / `print_r()` mask the password. An unserialised object needs
+  `addConnection()` before it can run a query; `copy()` is unaffected.
+* If the connection drops while a transaction or `LOCK TABLES` is open, the library
+  throws (code 2006) instead of reconnecting, because the server has already rolled the
+  transaction back and the remaining statements would otherwise be committed one by one.
 
 ### Query execution time benchmarking
 To track query execution time setTrace() function should be called.

@@ -14,7 +14,9 @@ class RegressionGuardTest extends BuilderTestCase
         $built = $this->db->where('id', 50, '>=')->startQuery('SELECT * FROM users')->buildOnly();
         $this->assertSqlEquals('SELECT * FROM users WHERE id >= ?', $built['sql']);
 
+        // The array(operator => value) spelling is opt-in.
         $db = new TestableMysqliDb('h', 'u', 'p', 'd');
+        $db->allowOperatorInValue = true;
         $built = $db->where('id', array('>=' => 50))->startQuery('SELECT * FROM users')->buildOnly();
         $this->assertSqlEquals('SELECT * FROM users WHERE id >= ?', $built['sql']);
     }
@@ -28,7 +30,9 @@ class RegressionGuardTest extends BuilderTestCase
             ->where('id', array(4, 20), 'BETWEEN')
             ->startQuery('SELECT * FROM users')->buildOnly();
 
-        $b = (new TestableMysqliDb('h', 'u', 'p', 'd'))
+        $legacy = new TestableMysqliDb('h', 'u', 'p', 'd');
+        $legacy->allowOperatorInValue = true;
+        $b = $legacy
             ->where('id', array('BETWEEN' => array(4, 20)))
             ->startQuery('SELECT * FROM users')->buildOnly();
 
@@ -42,7 +46,9 @@ class RegressionGuardTest extends BuilderTestCase
             ->where('id', array(1, 5, 27), 'IN')
             ->startQuery('SELECT * FROM users')->buildOnly();
 
-        $d = (new TestableMysqliDb('h', 'u', 'p', 'd'))
+        $legacy = new TestableMysqliDb('h', 'u', 'p', 'd');
+        $legacy->allowOperatorInValue = true;
+        $d = $legacy
             ->where('id', array('IN' => array(1, 5, 27)))
             ->startQuery('SELECT * FROM users')->buildOnly();
 
@@ -128,7 +134,7 @@ class RegressionGuardTest extends BuilderTestCase
     }
 
     /**
-     * The 'DBNULL' sentinel marks "no value was passed"; a real value must never be
+     * "No value was passed" is an internal marker object; a real value must never be
      * mistaken for it, and 0 in particular must still be bound.
      */
     public function testDbNullSentinelHandling()

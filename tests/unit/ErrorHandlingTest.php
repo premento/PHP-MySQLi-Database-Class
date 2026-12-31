@@ -90,7 +90,7 @@ class ErrorHandlingTest extends BuilderTestCase
         $this->db->lock(array('users', 'products'));
 
         $this->assertSame(
-            array('LOCK TABLES users READ, products READ'),
+            array('LOCK TABLES `users` READ, `products` READ'),
             $this->db->fake->unpreparedQueries
         );
     }
@@ -105,7 +105,7 @@ class ErrorHandlingTest extends BuilderTestCase
         $this->db->lock(array(5 => 'users', 9 => 'products'));
 
         $this->assertSame(
-            array('LOCK TABLES users READ, products READ'),
+            array('LOCK TABLES `users` READ, `products` READ'),
             $this->db->fake->unpreparedQueries
         );
     }
@@ -116,7 +116,7 @@ class ErrorHandlingTest extends BuilderTestCase
         $this->db->setLockMethod('WRITE');
         $this->db->lock('users');
 
-        $this->assertSame(array('LOCK TABLES t_users WRITE'), $this->db->fake->unpreparedQueries);
+        $this->assertSame(array('LOCK TABLES `t_users` WRITE'), $this->db->fake->unpreparedQueries);
     }
 
     public function testUnlock()

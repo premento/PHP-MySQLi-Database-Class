@@ -67,7 +67,7 @@ class InsertUpdateDeleteTest extends BuilderTestCase
         $this->db->where('id', 1)->update('users', array('loginCount' => $this->db->inc(2)));
 
         $this->assertSqlEquals(
-            'UPDATE users SET `loginCount` = loginCount+2 WHERE id = ?',
+            'UPDATE users SET `loginCount` = `loginCount`+2 WHERE id = ?',
             $this->db->lastPrepared()
         );
     }
@@ -76,7 +76,7 @@ class InsertUpdateDeleteTest extends BuilderTestCase
     {
         $this->db->where('id', 1)->update('users', array('active' => $this->db->not()));
 
-        $this->assertSqlContains('`active` = !active', $this->db->lastPrepared());
+        $this->assertSqlContains('`active` = !`active`', $this->db->lastPrepared());
     }
 
     public function testUpdateBuildsSetClauseAndWhere()
@@ -103,7 +103,7 @@ class InsertUpdateDeleteTest extends BuilderTestCase
             ->insert('users', array('login' => 'demo', 'loginCount' => 1));
 
         $sql = $this->db->lastPrepared();
-        $this->assertSqlContains('ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID (id), `loginCount` = ?', $sql);
+        $this->assertSqlContains('ON DUPLICATE KEY UPDATE `id`=LAST_INSERT_ID (`id`), `loginCount` = ?', $sql);
     }
 
     public function testDeleteBuildsStatementWithWhere()
@@ -195,10 +195,10 @@ class InsertUpdateDeleteTest extends BuilderTestCase
         $this->db->_buildDataPairs(array('login' => 'demo'), array('login', 'missing'), true);
     }
 
-    public function testUnknownFunctionOperationIsRejected()
+    public function testArrayValueIsRejected()
     {
         $this->expectException(Exception::class);
-        $this->expectExceptionMessage('Wrong operation');
+        $this->expectExceptionMessage("An array was given as the value of column 'login'");
 
         $this->db->insert('users', array('login' => array('[X]' => 'nope')));
     }

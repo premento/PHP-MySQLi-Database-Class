@@ -157,10 +157,12 @@ class CrudIntegrationTest extends IntegrationTestCase
     }
 
     /**
-     * Regression: the documented operator-as-key form silently produced invalid SQL.
+     * Regression: the operator-as-key form silently produced invalid SQL. The form is
+     * opt-in, because request data can produce the same array shape.
      */
     public function testOperatorAsArrayKey()
     {
+        $this->db->allowOperatorInValue = true;
         $this->createUsersTable();
         $this->db->insert('users', array('login' => 'a', 'customerId' => 10));
         $this->db->insert('users', array('login' => 'b', 'customerId' => 60));

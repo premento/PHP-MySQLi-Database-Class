@@ -46,11 +46,12 @@ class WhereBuilderTest extends BuilderTestCase
     }
 
     /**
-     * Regression: the documented operator-as-key form, where('id', Array('>=' => 50)),
-     * bound its value but emitted no operator or placeholder, producing "WHERE id".
+     * The operator-as-key form, where('id', Array('>=' => 50)), is opt-in: request data
+     * can produce the same shape, so it is off unless $allowOperatorInValue is set.
      */
     public function testOperatorAsArrayKeyIsSupported()
     {
+        $this->db->allowOperatorInValue = true;
         $built = $this->db->where('id', array('>=' => 50))->startQuery('SELECT * FROM users')->buildOnly();
 
         $this->assertSqlEquals('SELECT * FROM users WHERE id >= ?', $built['sql']);
@@ -59,6 +60,7 @@ class WhereBuilderTest extends BuilderTestCase
 
     public function testInOperatorAsArrayKeyIsSupported()
     {
+        $this->db->allowOperatorInValue = true;
         $built = $this->db->where('id', array('IN' => array(1, 5, 27)))
             ->startQuery('SELECT * FROM users')
             ->buildOnly();
@@ -69,6 +71,7 @@ class WhereBuilderTest extends BuilderTestCase
 
     public function testBetweenOperatorAsArrayKeyIsSupported()
     {
+        $this->db->allowOperatorInValue = true;
         $built = $this->db->where('id', array('BETWEEN' => array(4, 20)))
             ->startQuery('SELECT * FROM users')
             ->buildOnly();

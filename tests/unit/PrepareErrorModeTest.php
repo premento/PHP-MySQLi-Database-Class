@@ -59,6 +59,7 @@ class PrepareErrorModeTest extends TestCase
     public function testPrepareFailureIsReportedWithTheQueryText()
     {
         $db = new RealPrepareMysqliDb();
+        $db->includeQueryInErrors = true;
         $db->fake->prepareThrows = 'You have an error in your SQL syntax';
         $db->fake->errno = 1064;
 
@@ -72,6 +73,84 @@ class PrepareErrorModeTest extends TestCase
             $this->assertStringContainsString('SELECT * FROM bogus(', $e->getMessage());
             $this->assertSame(1064, $e->getCode());
         }
+    }
+
+    /**
+     * Exception messages get shown and logged, so the statement text is not part of them
+     * unless asked for. It stays available through getLastQuery().
+     */
+    public function testPrepareFailureDoesNotExposeTheQueryByDefault()
+    {
+        $db = new RealPrepareMysqliDb();
+        $db->fake->prepareThrows = 'You have an error in your SQL syntax';
+        $db->fake->errno = 1064;
+
+        try {
+            $db->buildPrepared('SELECT secret_column FROM secret_table WHERE (');
+            $this->fail('Expected _prepareQuery() to throw');
+        } catch (Exception $e) {
+            $this->assertSame('You have an error in your SQL syntax', $e->getMessage());
+            $this->assertStringNotContainsString('secret_table', $e->getMessage());
+        }
+
+        $this->assertSame('SELECT secret_column FROM secret_table WHERE (', $db->getLastQuery());
+    }
+
+    /**
+     * A reconnect in the middle of a transaction would run the remaining statements in
+     * autocommit mode on the new connection and commit half of the work.
+     */
+    public function testServerGoneAwayInsideATransactionDoesNotReconnect()
+    {
+        $db = new RealPrepareMysqliDb();
+        $db->startTransaction();
+
+        $db->fake->prepareThrows = 'MySQL server has gone away';
+        $db->fake->errno = 2006;
+
+        try {
+            $db->buildPrepared('UPDATE accounts SET balance = balance - 10 WHERE id = 1');
+            $this->fail('Expected the lost connection to be reported');
+        } catch (Exception $e) {
+            $this->assertSame(2006, $e->getCode());
+            $this->assertStringContainsString('nothing was committed', $e->getMessage());
+        }
+
+        $this->assertSame(0, $db->connectCalls, 'no silent reconnect inside a transaction');
+
+        $flag = new ReflectionProperty(MysqliDb::class, '_transaction_in_progress');
+        $this->assertFalse($flag->getValue($db), 'the dead transaction is not left marked as open');
+    }
+
+    public function testServerGoneAwayWhileTablesAreLockedDoesNotReconnect()
+    {
+        $db = new RealPrepareMysqliDb();
+        $db->lock('users');
+
+        $db->fake->prepareThrows = 'MySQL server has gone away';
+        $db->fake->errno = 2006;
+
+        try {
+            $db->buildPrepared('UPDATE users SET a = 1');
+            $this->fail('Expected the lost connection to be reported');
+        } catch (Exception $e) {
+            $this->assertSame(2006, $e->getCode());
+        }
+
+        $this->assertSame(0, $db->connectCalls);
+    }
+
+    public function testReconnectStillHappensAfterUnlock()
+    {
+        $db = new RealPrepareMysqliDb();
+        $db->lock('users');
+        $db->unlock();
+
+        $db->fake->prepareThrows = 'MySQL server has gone away';
+        $db->fake->errno = 2006;
+
+        $this->assertInstanceOf(FakeStatement::class, $db->buildPrepared('SELECT 1'));
+        $this->assertSame(1, $db->connectCalls);
     }
 
     public function testPrepareFailureIsAlsoHandledWhenMysqliReturnsFalse()

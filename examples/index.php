@@ -14,7 +14,7 @@
  *     customerId INT NOT NULL,
  *     firstName VARCHAR(32) NULL,
  *     lastName VARCHAR(32) NULL,
- *     password TEXT NULL,
+ *     password VARCHAR(255) NULL,
  *     createdAt DATETIME NULL,
  *     expires DATETIME NULL
  *   );
@@ -39,6 +39,9 @@ function h($value)
 
 /**
  * Per-session CSRF token, checked on every state changing request.
+ *
+ * It only ever travels in a POST body. A token in a link ends up in browser history,
+ * server logs and Referer headers.
  */
 function csrfToken()
 {
@@ -51,7 +54,14 @@ function csrfToken()
 
 function requireCsrf()
 {
-    $sent = isset($_REQUEST['csrf']) ? (string) $_REQUEST['csrf'] : '';
+    // State changing actions are POST only.
+    if (!isset($_SERVER['REQUEST_METHOD']) || $_SERVER['REQUEST_METHOD'] !== 'POST') {
+        http_response_code(405);
+        header('Allow: POST');
+        exit('Method not allowed');
+    }
+
+    $sent = post('csrf');
 
     if (!hash_equals(csrfToken(), $sent)) {
         http_response_code(400);
@@ -74,7 +84,7 @@ function printUsers()
         return;
     }
 
-    $csrf = urlencode(csrfToken());
+    $csrf = h(csrfToken());
 
     foreach ($users as $u) {
         $id = urlencode($u['id']);
@@ -83,7 +93,11 @@ function printUsers()
             <td>" . h($u['login']) . "</td>
             <td>" . h($u['firstName']) . ' ' . h($u['lastName']) . "</td>
             <td>
-                <a href='index.php?action=rm&id={$id}&csrf={$csrf}'>rm</a> ::
+                <form action='index.php?action=rm' method='post' style='display:inline'>
+                    <input type='hidden' name='csrf' value='{$csrf}'>
+                    <input type='hidden' name='id' value='" . h($u['id']) . "'>
+                    <button type='submit'>rm</button>
+                </form> ::
                 <a href='index.php?action=mod&id={$id}'>ed</a>
             </td>
         </tr>";
@@ -101,7 +115,9 @@ function action_adddb()
         'customerId' => 1,
         'firstName' => post('firstName'),
         'lastName' => post('lastName'),
-        'password' => $db->func('SHA1(?)', array(post('password') . 'salt123')),
+        // Never a fast hash with a fixed salt: password_hash() picks a slow algorithm
+        // and a random salt per password. Check it later with password_verify().
+        'password' => password_hash(post('password'), PASSWORD_DEFAULT),
         'createdAt' => $db->now(),
         'expires' => $db->now('+1Y'),
     );
@@ -139,7 +155,7 @@ function action_rm()
 
     requireCsrf();
 
-    $id = isset($_GET['id']) ? (int) $_GET['id'] : 0;
+    $id = (int) post('id');
     $db->where('customerId', 1);
     $db->where('id', $id);
     $db->delete('users');
@@ -154,9 +170,11 @@ function action_mod()
 
     $action = 'moddb';
     $id = isset($_GET['id']) ? (int) $_GET['id'] : 0;
+    $db->where('customerId', 1);
     $db->where('id', $id);
 
-    $found = $db->getOne('users');
+    // Only the columns the form shows. The password hash has no business in the page.
+    $found = $db->getOne('users', array('id', 'login', 'firstName', 'lastName'));
     if ($found) {
         $data = $found + $data;
     }

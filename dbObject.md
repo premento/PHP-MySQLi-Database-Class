@@ -358,6 +358,25 @@ $user->password = "my-new-password";
 
 Won't change the current `password` value.
 
+Hidden fields are also left out of `toArray()`, `toJson()`, `json_encode($user)`, string
+casts and `JsonBuilder()` results, so a model does not leak them when it is sent to a
+client. `ArrayBuilder()` returns the raw database rows and therefore still contains them.
+Server side code that needs a hidden value, for example to call `password_verify()`,
+reads it from `$user->data['password']`.
+
+### Input handling
+A model only saves the columns listed in `$dbFields`, but every listed column can be
+set by whoever supplies the data. Do not pass `$_POST` or a decoded JSON body straight
+to `new User($data)` or `save($data)` if `$dbFields` contains columns such as `is_admin`:
+pick the keys you expect first.
+
+An array (or any object other than a related model or an expression from `$db->func()`,
+`$db->now()`, `$db->inc()`, `$db->dec()`, `$db->not()`) given for a column that is not in
+`$jsonFields` or `$arrayFields` fails validation with "invalid value".
+
+`dbObject::table()` only returns models. A name that resolves to an existing class which
+is not a `dbObject` throws.
+
 ### Examples
 
 Please look for a use examples in <a href='tests/dbObjectTests.php'>tests file</a> and test models inside the <a href='tests/models/'>test models</a> directory
