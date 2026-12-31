@@ -26,6 +26,7 @@ MysqliDb -- Simple MySQLi wrapper and object mapper with prepared statements
 **[Transaction Helpers](#transaction-helpers)**  
 **[Error Helpers](#error-helpers)**  
 **[Table Locking](#table-locking)**  
+**[Performance](#performance)**  
 **[Requirements](#requirements)**  
 **[Running the tests](#running-the-tests)**  
 
@@ -219,6 +220,32 @@ if(!$ids) {
 }
 ```
 
+#### Bulk insert
+`insertMulti()` sends one INSERT per row so that it can return every new id. When you do
+not need the ids, `insertBulk()` packs the rows into multi-row statements
+(`INSERT ... VALUES (...), (...), ...`), which is many times faster for imports, above all
+when the database is on another machine. It takes the same two input shapes and returns
+the number of rows inserted, or `false` when a statement failed:
+
+```php
+$inserted = $db->insertBulk('users', $data);            // rows as column => value arrays
+$inserted = $db->insertBulk('users', $data, $keys);     // rows as plain lists
+$inserted = $db->insertBulk('users', $data, null, 1000); // at most 1000 rows per statement (default 500)
+
+if ($inserted === false)
+    echo 'insert failed: ' . $db->getLastError();
+```
+
+* Every row must have the same columns as the first one.
+* Values follow the rules of `insert()`: they are bound, and `$db->now()` / `$db->func()`
+  are allowed.
+* Query options apply to every statement, e.g. `$db->setQueryOption('IGNORE')->insertBulk(...)`.
+* `onDuplicate()` is not supported; use `insert()` or `insertMulti()` for upserts.
+* When the rows need more than one statement they run in a transaction (unless one is
+  already open), so a failure leaves nothing behind.
+* `getLastQuery()` shows the last statement with its `?` placeholders, and `getInsertId()`
+  gives the id of that statement's first row.
+
 ### Replace Query
 <a href='https://dev.mysql.com/doc/refman/5.0/en/replace.html'>Replace()</a> method implements same API as insert();
 
@@ -358,6 +385,8 @@ $products = $db->arraybuilder()->paginate("products", $page);
 echo "showing $page out of " . $db->totalPages;
 
 ```
+`paginate()` gets the total through `withTotalCount()`, described under
+[Where / Having Methods](#where--having-methods).
 
 ### Result transformation / map
 Instead of getting an pure array of results its possible to get result in an associative array with a needed key. If only 2 fields to fetch will be set in get(),
@@ -613,6 +642,18 @@ $users = $db->withTotalCount()->get('users', Array ($offset, $count));
 echo "Showing {$count} from {$db->totalCount}";
 ```
 
+The total comes from a second query, `SELECT COUNT(*)` with the same joins and
+conditions, rather than from `SQL_CALC_FOUND_ROWS` (deprecated since MySQL 8.0.17). That
+lets the page query stop at its `LIMIT`, which is markedly faster on large tables. The
+count query is skipped when the page comes back short, because the total is then already
+known. On a small result set over a network it costs one extra round trip.
+
+Queries that use `groupBy()`, `having()` or `DISTINCT` still use `SQL_CALC_FOUND_ROWS`,
+since a plain `COUNT(*)` would not count their rows correctly, and you can ask for it
+yourself with `$db->setQueryOption('SQL_CALC_FOUND_ROWS')`. The page and the count are two
+statements, so on a table that is being written to the total can be a row or two out of
+step with the page; run them in a transaction if that matters.
+
 ### Query Keywords
 To add LOW PRIORITY | DELAYED | HIGH PRIORITY | IGNORE and the rest of the mysql keywords to INSERT (), REPLACE (), GET (), UPDATE (), DELETE() method or FOR UPDATE | LOCK IN SHARE MODE into SELECT ():
 ```php
@@ -761,6 +802,12 @@ $cnt = $db->getValue ("customers", "count(id)");
 echo "total records found: " . $cnt;
 // SELECT count(id) FROM customers WHERE agentId = 10 AND active = 1
 ```
+
+A copy runs on the same database connection as the object it was copied from. It does
+not open a second one, so copying is cheap and a copy made inside a transaction sees that
+transaction's uncommitted rows. The other side of that: the transaction and any table
+locks are shared, so commit or roll back through the object that started the transaction,
+and `disconnect()` on either object closes the connection for both.
 
 ### Subqueries
 Subquery init
@@ -925,6 +972,63 @@ $db->includeQueryInErrors = true;
 * If the connection drops while a transaction or `LOCK TABLES` is open, the library
   throws (code 2006) instead of reconnecting, because the server has already rolled the
   transaction back and the remaining statements would otherwise be committed one by one.
+
+### Performance
+Most of the time a query takes is spent waiting for the database, so the features below
+are about sending fewer statements.
+
+#### Reading large results row by row
+`get()` builds every row into a PHP array before it returns: about 190 MB for 300,000
+rows of seven columns. `cursor()` runs the same query and returns a generator instead, so
+only the current row exists as a PHP value:
+
+```php
+foreach ($db->where ('active', 1)->orderBy ('id', 'asc')->cursor ('users') as $user) {
+    // $user is one row; other queries can run here
+}
+
+// cursor ($tableName, $numRows = null, $columns = '*', $buffered = true)
+foreach ($db->cursor ('logs', null, 'id, message', false) as $row) { ... }
+```
+
+`where()`, `orderBy()`, `join()` and the `ObjectBuilder()` / `JsonBuilder()` return types
+apply as they do for `get()`. The query runs when `cursor()` is called. `map()` and
+`withTotalCount()` are not supported.
+
+| Mode | Memory for the 300,000 rows above | Notes |
+| --- | --- | --- |
+| `get()` | about 190 MB | everything in a PHP array |
+| `cursor()` buffered (default) | about 45 MB | the result is held in the client library's compact buffer; `$db->count` is set; other queries can run inside the loop |
+| `cursor()` with `$buffered = false` | about 2 MB | rows are read from the server as the loop asks for them; **no other query can run on this connection until the loop has finished** |
+
+#### Reusing prepared statements
+Every query is prepared, executed and closed, which is two round trips to the server.
+With a statement cache, a query whose SQL text was seen before skips the prepare:
+
+```php
+$db->statementCacheSize = 20;   // 0, the default, turns the cache off
+
+foreach ($ids as $id)
+    $row = $db->where ('id', $id)->getOne ('users');   // prepared once, executed many times
+```
+
+This roughly halves the time of a query that is repeated with different values (lookups in
+a loop, queue workers, imports) and does nothing for queries that each run once, which is
+why it is off by default. The cache is per connection, holds the most recently used
+`SELECT` / `INSERT` / `UPDATE` / `DELETE` / `REPLACE` statements and closes the rest, so
+the setting is also the number of statements left open on the server; 20 to 50 is plenty.
+If the connection is lost, cached statements are prepared again on the new connection
+(outside a transaction; inside one the library throws, as described under
+[Security notes](#security-notes)).
+
+#### Other things worth knowing
+* Use `insertBulk()` rather than `insertMulti()` or a loop of `insert()` when you do not
+  need the new ids. See [Bulk insert](#bulk-insert).
+* `dbObject::with()` loads a `hasMany` relation for a whole result in one query instead of
+  one per row. See [dbObject](dbObject.md).
+* `withTotalCount()` and `paginate()` no longer use `SQL_CALC_FOUND_ROWS` for plain
+  queries.
+* `copy()` shares the connection instead of opening a new one.
 
 ### Query execution time benchmarking
 To track query execution time setTrace() function should be called.

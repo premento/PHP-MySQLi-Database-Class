@@ -201,6 +201,24 @@ In the `hasMany` array should be defined the target object name (product in exam
     }
 ```
 
+Read like this, the relation is queried when it is first used, once per object. For a
+list of objects that means one query per row. Use `with()` to load the relation for the
+whole list at once:
+```php
+    $users = user::with('products')->get();
+    // sql: select * from users
+    // sql: select * from $product_table where userid in (1, 2, 3, ...)
+    foreach ($users as $user) {
+        foreach ((array) $user->products as $p)   // no further queries
+            echo $p->title;
+    }
+```
+However many users come back, their products are fetched with a single extra query
+(one per 1,000 users for very large lists), and the same holds for `paginate()`,
+`ArrayBuilder()` and `JsonBuilder()`. A user without products gets `null`, as before.
+`with()` on a single object (`byId()`, `getOne()`) still runs the relation query for that
+one object.
+
 ### Joining tables
 ```php
 $depts = product::join('user');
@@ -322,6 +340,22 @@ $products = product::arraybuilder()->paginate($page);
 echo "showing $page out of " . product::$totalPages;
 
 ```
+
+### Reading large tables
+`get()` creates one object per row and returns them all at once. To walk through a large
+table without holding it in memory, use `cursor()`, which returns the rows one at a time:
+```php
+foreach (user::where('active', 1)->orderBy('id', 'asc')->cursor() as $user) {
+    echo $user->login;
+}
+
+// cursor($limit = null, $fields = null, $buffered = true)
+foreach (user::ArrayBuilder()->cursor(1000, 'id, login') as $row) { ... }
+```
+It yields objects, arrays or json strings according to the builder in use. `with()` is not
+supported here. Passing `false` as the third argument reads straight from the server and
+uses the least memory, but no other query can run on the connection until the loop has
+finished. See the Performance section of the [readme](readme.md) for the details.
 
 ### Hidden Fields
 Sometimes it's important to block some fields that can be accessed from outside the model class (for example, the user password).

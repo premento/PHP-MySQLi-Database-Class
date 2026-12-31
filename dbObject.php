@@ -19,6 +19,7 @@
  * @method mixed get(mixed $limit, mixed $fields)
  * @method mixed getOne(mixed $fields)
  * @method mixed paginate(int $page, array $fields)
+ * @method Generator cursor(mixed $limit = null, mixed $fields = null, bool $buffered = true)
  * @method dbObject query($query, $numRows = null)
  * @method dbObject rawQuery($query, $bindParams = null)
  * @method dbObject join(string $objectName, string $key, string $joinType, string $primaryKey)
@@ -79,6 +80,13 @@ class dbObject implements JsonSerializable
      * @var string
      */
     private $_with = array();
+    /**
+     * hasMany relations that with() already loaded into $data for this object, so that
+     * reading them does not query again.
+     *
+     * @var string[]
+     */
+    private $_loaded = array();
     /**
      * Per page limit for pagination
      *
@@ -227,6 +235,12 @@ class dbObject implements JsonSerializable
                     $obj->returnType = $this->returnType;
                     return $this->data[$name] = $obj->byId($this->data[$key]);
                 case 'hasmany':
+                    // Loaded together with the parent rows by with(): no second query.
+                    // with() files the relation under the table prefix plus its name.
+                    $loadedKey = MysqliDb::$prefix . $name;
+                    if (in_array($loadedKey, $this->_loaded, true))
+                        return isset($this->data[$loadedKey]) ? $this->data[$loadedKey] : null;
+
                     $key = $this->relations[$name][2];
                     if (!array_key_exists($this->primaryKey, $this->data))
                         return null;
@@ -513,13 +527,16 @@ class dbObject implements JsonSerializable
         if ($this->db->count == 0)
             return null;
 
+        $many = $this->preloadHasMany($results);
+
         foreach ($results as $k => &$r) {
             $this->processArrays($r);
             $this->data = $r;
-            $this->processAllWith($r, false);
+            $this->processAllWith($r, false, $many);
             if ($this->returnType == 'Object') {
                 $item = new static($r);
                 $item->isNew = false;
+                $item->_loaded = array_keys($many);
                 $objects[$k] = $item;
             }
         }
@@ -614,13 +631,16 @@ class dbObject implements JsonSerializable
         self::$totalCount = $this->db->totalCount;
         if ($this->db->count == 0) return null;
 
+        $many = $this->preloadHasMany($res);
+
         foreach ($res as $k => &$r) {
             $this->processArrays($r);
             $this->data = $r;
-            $this->processAllWith($r, false);
+            $this->processAllWith($r, false, $many);
             if ($this->returnType == 'Object') {
                 $item = new static($r);
                 $item->isNew = false;
+                $item->_loaded = array_keys($many);
                 $objects[$k] = $item;
             }
         }
@@ -764,7 +784,7 @@ class dbObject implements JsonSerializable
      *
      * @param array $data
      */
-    private function processAllWith(&$data, $shouldReset = true)
+    private function processAllWith(&$data, $shouldReset = true, $preloaded = array())
     {
         if (count($this->_with) == 0)
             return;
@@ -796,11 +816,128 @@ class dbObject implements JsonSerializable
                     }
                 }
                 unset($data[$table]);
+            } else if (array_key_exists($name, $preloaded)) {
+                // hasMany rows fetched for the whole result in one query, see preloadHasMany()
+                $id = is_array($data) && isset($data[$this->primaryKey]) ? $data[$this->primaryKey] : null;
+                $data[$name] = ($id !== null && isset($preloaded[$name][$id])) ? $preloaded[$name][$id] : null;
             } else
                 $data[$name] = $this->$name;
         }
         if ($shouldReset)
             $this->_with = array();
+    }
+
+    /**
+     * Load the hasMany relations named in with() for a whole result at once.
+     *
+     * Reading a hasMany relation row by row costs one query per row (500 rows, 501
+     * queries). Here the children of every row are fetched together with
+     * "WHERE <foreign key> IN (...)" and handed out by parent id, so a result costs one
+     * extra query per relation however many rows it has.
+     *
+     * @param mixed $rows The rows get() / paginate() fetched.
+     *
+     * @return array [relation name => [parent id => children]], in the form the current
+     *               return type expects.
+     */
+    private function preloadHasMany($rows)
+    {
+        $loaded = array();
+
+        if (count($this->_with) == 0 || !is_array($rows))
+            return $loaded;
+
+        foreach ($this->_with as $name => $opts) {
+            if (strtolower($opts[0]) != 'hasmany' || !isset($opts[2]))
+                continue;
+
+            $modelName = $opts[1];
+            $key = $opts[2];
+            $loaded[$name] = array();
+
+            $ids = array();
+            foreach ($rows as $row) {
+                if (is_array($row) && isset($row[$this->primaryKey]) && is_scalar($row[$this->primaryKey]))
+                    $ids[$row[$this->primaryKey]] = $row[$this->primaryKey];
+            }
+
+            // Stay well below the limit of 65,535 placeholders per statement.
+            foreach (array_chunk(array_values($ids), 1000) as $chunk) {
+                $obj = new $modelName;
+                $obj->returnType = $this->returnType == 'Object' ? 'Object' : 'Array';
+                $children = $obj->where($key, $chunk, 'IN')->get();
+
+                foreach ((array) $children as $child) {
+                    $row = $child instanceof dbObject ? $child->data : $child;
+                    if (!is_array($row) || !isset($row[$key]))
+                        continue;
+
+                    $loaded[$name][$row[$key]][] = $this->returnType == 'Json' ? $obj->withoutHidden($child) : $child;
+                }
+            }
+
+            // The Json return type has always nested a relation as a JSON string.
+            if ($this->returnType == 'Json') {
+                foreach ($loaded[$name] as $id => $children)
+                    $loaded[$name][$id] = json_encode($children);
+            }
+        }
+
+        return $loaded;
+    }
+
+    /**
+     * Fetch rows one at a time instead of as one array, see MysqliDb::cursor().
+     *
+     * Yields models, arrays or JSON strings depending on the return type builder in use.
+     * where(), orderBy() and join() apply as usual; with() is not supported, because a
+     * relation would have to be queried again for every row.
+     *
+     * @param int|array    $limit    Array to define SQL limit in format Array ($offset, $count)
+     *                               or only $count
+     * @param array|string $fields   Array or coma separated list of fields to fetch
+     * @param bool         $buffered false reads straight from the server and uses the
+     *                               least memory, but blocks other queries on the
+     *                               connection until the loop is done.
+     *
+     * @return Generator
+     * @throws Exception
+     */
+    protected function cursor($limit = null, $fields = null, $buffered = true)
+    {
+        if (count($this->_with) != 0) {
+            $this->_with = array();
+            throw new Exception("cursor() does not support with(); read the relation inside the loop instead");
+        }
+
+        $rows = $this->db->ArrayBuilder()->cursor($this->dbTable, $limit, $fields, $buffered);
+
+        return $this->iterateModels($rows, $this->returnType);
+    }
+
+    /**
+     * Generator behind cursor().
+     *
+     * @param Generator $rows
+     * @param string    $returnType
+     *
+     * @return Generator
+     */
+    private function iterateModels($rows, $returnType)
+    {
+        foreach ($rows as $row) {
+            $this->processArrays($row);
+
+            if ($returnType == 'Object') {
+                $item = new static($row);
+                $item->isNew = false;
+                yield $item;
+            } else if ($returnType == 'Json') {
+                yield json_encode($this->withoutHidden($row));
+            } else {
+                yield $row;
+            }
+        }
     }
 
     /*

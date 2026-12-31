@@ -193,7 +193,8 @@ class ErrorHandlingTest extends BuilderTestCase
         $this->db->pageLimit = 15;
         $this->db->paginate('users', 3);
 
-        $this->assertSqlContains('LIMIT 30, 15', $this->db->lastPrepared());
+        // The page query comes first; a COUNT(*) for the total may follow it.
+        $this->assertSqlContains('LIMIT 30, 15', $this->db->preparedQueries[0]);
     }
 
     public function testPaginateClampsPageNumbersBelowOne()
@@ -220,8 +221,11 @@ class ErrorHandlingTest extends BuilderTestCase
 
         $this->assertInstanceOf(MysqliDb::class, $copy);
         $this->assertNotSame($db, $copy);
-        $this->assertSame(array(), $property->getValue($copy), 'the copy must not share connections');
-        $this->assertNotSame(array(), $property->getValue($db), 'the original keeps its connection');
+        $this->assertSame(
+            $property->getValue($db)['default'],
+            $property->getValue($copy)['default'],
+            'the copy runs on the same connection instead of opening a second one'
+        );
     }
 
     public function testIntervalBuildsDateArithmetic()

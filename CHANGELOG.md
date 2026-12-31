@@ -65,6 +65,43 @@ on; read them before upgrading.**
 * `examples/index.php` stores passwords with `password_hash()`, deletes through a POST
   form, and no longer puts the CSRF token in a URL.
 
+### Performance
+
+Changes that cut the number of statements sent to the server. Measured on MariaDB 10.11
+with PHP 8.3; the gains are larger the further away the database is.
+
+* **New `insertBulk($table, $rows, $dataKeys = null, $chunkSize = 500)`** inserts rows with
+  multi-row `INSERT` statements and returns the number of rows inserted. 5,000 rows took
+  about 665 ms with `insertMulti()` and 50 ms with `insertBulk()` on a local server.
+  `insertMulti()` is unchanged and still returns every new id.
+* **`dbObject::with()` loads a `hasMany` relation for the whole result in one query**
+  (`WHERE key IN (...)`) instead of one query per row, for `get()` and `paginate()` in
+  every return type. Reading the relation from the returned objects no longer queries
+  again either. 500 parents went from 501 queries to 2.
+* **`withTotalCount()` and `paginate()` use a separate `SELECT COUNT(*)`** instead of
+  `SQL_CALC_FOUND_ROWS`, which is deprecated since MySQL 8.0.17 and stops the page query
+  from ending at its `LIMIT`. About twice as fast on a 300,000 row table. The count query
+  is skipped when the page comes back short or when there is no `LIMIT`. *Behaviour
+  changes:* the generated SQL no longer contains `SQL_CALC_FOUND_ROWS` for plain queries
+  (it is still used for `GROUP BY`, `HAVING` and `DISTINCT`, and can be requested with
+  `setQueryOption()`); a full page of a small result costs one extra round trip; and the
+  page and its total are two statements, so they can differ by concurrent writes unless
+  run in a transaction.
+* **`copy()` shares the database connection** instead of opening a new one on its first
+  query. *Behaviour change:* a copy now takes part in the original's transaction and
+  table locks (it used to run outside them and could not see uncommitted rows), and
+  `disconnect()` on either object closes the connection for both.
+* **New opt-in statement cache, `$db->statementCacheSize`** (default 0 = off). A query
+  whose SQL text was seen before reuses its open prepared statement and skips the
+  prepare, which about halves the time of a query repeated in a loop. Cached statements
+  are re-prepared after a lost connection.
+* **New `cursor($table, $numRows, $columns, $buffered = true)`** (and
+  `dbObject::cursor()`) returns a generator that yields rows one at a time. 300,000 rows
+  peaked at 194 MB with `get()`, 45 MB with a buffered cursor and 2 MB unbuffered.
+* `_executeStatement()` takes its statement by reference, so that it can swap in a fresh
+  one when a cached statement's connection has died. Subclasses that override it need
+  the `&`.
+
 ### Correctness
 
 A correctness pass over `MysqliDb` and `dbObject`, plus a real test suite.
