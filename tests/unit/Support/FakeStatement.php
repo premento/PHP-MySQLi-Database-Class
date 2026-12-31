@@ -44,6 +44,15 @@ class FakeStatement
     /** @var int */
     public $insert_id = 0;
 
+    /** @var int Row count, known once store_result() has been called. */
+    public $num_rows = 0;
+
+    /** @var bool Whether store_result() was called. */
+    public $stored = false;
+
+    /** @var int Number of times free_result() was called. */
+    public $freeCount = 0;
+
     // --- test knobs ---------------------------------------------------------
 
     /** @var bool Return value for execute(). */
@@ -51,6 +60,9 @@ class FakeStatement
 
     /** @var string|null When set, execute() throws mysqli_sql_exception with this message. */
     public $throwOnExecute = null;
+
+    /** @var int Error number reported together with $throwOnExecute. */
+    public $throwErrno = 1064;
 
     /**
      * Rows this statement serves, as a list of column => value maps. While this is null
@@ -86,11 +98,14 @@ class FakeStatement
     public function execute()
     {
         $this->executeCount++;
+        // A statement can be executed again (the statement cache does that): serve its
+        // rows from the start each time.
+        $this->fetchCursor = 0;
 
         if ($this->throwOnExecute !== null) {
             $this->error = $this->throwOnExecute;
-            $this->errno = 1064;
-            throw new mysqli_sql_exception($this->throwOnExecute, 1064);
+            $this->errno = $this->throwErrno;
+            throw new mysqli_sql_exception($this->throwOnExecute, $this->throwErrno);
         }
 
         return $this->executeResult;
@@ -114,11 +129,16 @@ class FakeStatement
 
     public function store_result()
     {
+        $this->stored = true;
+        $this->num_rows = $this->resultRows === null ? 0 : count($this->resultRows);
+
         return true;
     }
 
     public function free_result()
     {
+        $this->freeCount++;
+
         return true;
     }
 

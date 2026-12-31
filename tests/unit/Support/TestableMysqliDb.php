@@ -38,6 +38,15 @@ class TestableMysqliDb extends MysqliDb
     /** @var string Table name reported for every column of those rows. */
     public $nextResultTable = '';
 
+    /**
+     * Result sets for the coming statements, one entry per prepared statement, in order.
+     * While this is not empty it takes precedence over $nextResultRows, which lets a test
+     * give the page query and the follow-up query (a COUNT(*), a relation) different rows.
+     *
+     * @var array[]
+     */
+    public $resultRowsQueue = array();
+
     public function __construct($host = null, $username = null, $password = null, $db = null, $port = null, $charset = 'utf8', $socket = null)
     {
         parent::__construct($host, $username, $password, $db, $port, $charset, $socket);
@@ -61,7 +70,7 @@ class TestableMysqliDb extends MysqliDb
         $stmt->insert_id = $this->nextInsertId;
         $stmt->executeResult = $this->nextExecuteResult;
         $stmt->throwOnExecute = $this->nextExecuteThrows;
-        $stmt->resultRows = $this->nextResultRows;
+        $stmt->resultRows = empty($this->resultRowsQueue) ? $this->nextResultRows : array_shift($this->resultRowsQueue);
         $stmt->resultTable = $this->nextResultTable;
 
         $this->statements[] = $stmt;

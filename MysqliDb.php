@@ -339,6 +339,51 @@ class MysqliDb
     public $includeQueryInErrors = false;
 
     /**
+     * How many prepared statements to keep open for reuse, per connection. 0 turns the
+     * cache off, which is the default.
+     *
+     * Every query is normally prepared, executed and closed, which costs two round trips
+     * to the server. With a cache, a query whose SQL text was seen before skips the
+     * prepare. That roughly halves the time of a query that is repeated with different
+     * values (a lookup in a loop, a queue worker), and does nothing for queries that are
+     * each run once. The statements stay open on the server until they are evicted or
+     * the connection closes, so keep the number small (20 to 50 is plenty).
+     *
+     * @var int
+     */
+    public $statementCacheSize = 0;
+
+    /**
+     * Open statements kept for reuse: [connection name => [SQL text => statement]],
+     * least recently used first.
+     *
+     * @var array
+     */
+    protected $_statementCache = array();
+
+    /**
+     * Set while a statement is prepared that must not come from, or go into, the cache.
+     *
+     * @var bool
+     */
+    protected $_bypassStatementCache = false;
+
+    /**
+     * Whether the next get() should also work out the total number of matching rows.
+     *
+     * @var bool
+     */
+    protected $_withTotalCount = false;
+
+    /**
+     * The query text and bind values as they stood right after the WHERE clause was
+     * built, kept so get() can derive its COUNT(*) query from them.
+     *
+     * @var array|null
+     */
+    protected $_countParts = null;
+
+    /**
      * Whether LOCK TABLES is currently in effect on this object's connection.
      *
      * @var bool
@@ -503,6 +548,8 @@ class MysqliDb
                 throw new Exception('Could not set the connection character set to ' . $charset);
             }
         }
+        // Statements prepared on the previous handle are useless on the new one.
+        $this->_forgetStatements($connectionName);
         $this->_mysqli[$connectionName] = $mysqli;
     }
 
@@ -547,6 +594,7 @@ class MysqliDb
         if (!isset($this->_mysqli[$connection]))
             return;
 
+        $this->_forgetStatements($connection);
         $this->_mysqli[$connection]->close();
         unset($this->_mysqli[$connection]);
     }
@@ -633,6 +681,9 @@ class MysqliDb
         $this->_lastInsertId = null;
         $this->_updateColumns = null;
         $this->_mapKey = null;
+        $this->_withTotalCount = false;
+        $this->_countParts = null;
+        $this->_bypassStatementCache = false;
         if (!$this->_transaction_in_progress) {
             $this->defConnectionName = 'default';
         }
@@ -887,6 +938,9 @@ class MysqliDb
             call_user_func_array(array($stmt, 'bind_param'), $this->refValues($params));
         }
 
+        // _executeStatement() re-binds from here if it has to re-prepare a cached statement.
+        $this->_bindParams = $params;
+
         $this->_executeStatement($stmt);
         $this->count = $stmt->affected_rows;
         $this->_lastQuery = $this->replacePlaceHolders($this->_query, $params);
@@ -1025,14 +1079,24 @@ class MysqliDb
     }
 
     /**
-     * Function to enable SQL_CALC_FOUND_ROWS in the get queries
+     * Make the next get() also report, in $totalCount, how many rows match without the
+     * LIMIT.
+     *
+     * The total comes from a separate SELECT COUNT(*) with the same joins and conditions,
+     * which is faster than SQL_CALC_FOUND_ROWS (deprecated since MySQL 8.0.17) because the
+     * main query can stop at its LIMIT. The count query is skipped altogether when the
+     * page comes back short, since the total is then already known. Queries that use
+     * GROUP BY, HAVING or DISTINCT still fall back to SQL_CALC_FOUND_ROWS, as a plain
+     * COUNT(*) would not count their rows correctly.
+     *
+     * The two statements run one after the other, so on a busy table the total can be a
+     * row or two out of step with the page. Run them in a transaction if that matters.
      *
      * @return MysqliDb
-     * @throws Exception
      */
     public function withTotalCount()
     {
-        $this->setQueryOption('SQL_CALC_FOUND_ROWS');
+        $this->_withTotalCount = true;
         return $this;
     }
 
@@ -1061,19 +1125,256 @@ class MysqliDb
             $this->_tableName = $tableName;
         }
 
-        $this->_query = 'SELECT ' . implode(' ', $this->_queryOptions) . ' ' .
+        // How the total for withTotalCount() will be obtained: a COUNT(*) query for a
+        // plain select, SQL_CALC_FOUND_ROWS where COUNT(*) would give the wrong number,
+        // and nothing extra when there is no LIMIT to look past.
+        $countQuery = false;
+        if ($this->_withTotalCount && !$this->isSubQuery && $numRows !== null) {
+            if (
+                empty($this->_groupBy) && empty($this->_having)
+                && !array_intersect(array('DISTINCT', 'DISTINCTROW', 'SQL_CALC_FOUND_ROWS'), $this->_queryOptions)
+            ) {
+                $countQuery = true;
+            } elseif (!in_array('SQL_CALC_FOUND_ROWS', $this->_queryOptions)) {
+                $this->_queryOptions[] = 'SQL_CALC_FOUND_ROWS';
+            }
+        }
+
+        $head = 'SELECT ' . implode(' ', $this->_queryOptions) . ' ' .
             $column . " FROM " . $this->_tableName;
+        $this->_query = $head;
         $stmt = $this->_buildQuery($numRows);
 
         if ($this->isSubQuery) {
             return $this;
         }
 
-        $this->_executeStatement($stmt);
+        $executed = $this->_executeStatement($stmt);
         $res = $this->_dynamicBindResults($stmt);
+
+        if ($this->_withTotalCount && $numRows === null) {
+            $this->totalCount = $this->count;
+        } elseif ($countQuery && $executed) {
+            $this->totalCount = $this->_countTotalRows($head, $numRows);
+        }
+
         $this->reset();
 
         return $res;
+    }
+
+    /**
+     * Work out the total for withTotalCount() after the page itself has been fetched.
+     *
+     * @param string    $head    The "SELECT ... FROM table" opening of the page query.
+     * @param int|array $numRows The limit the page query ran with.
+     *
+     * @return int
+     * @throws Exception
+     */
+    protected function _countTotalRows($head, $numRows)
+    {
+        if (is_array($numRows)) {
+            $offset = (int) $numRows[0];
+            $limit = (int) $numRows[1];
+        } else {
+            $offset = 0;
+            $limit = (int) $numRows;
+        }
+
+        // A page that came back short is the last one: the total is already known.
+        if ($this->count < $limit && ($this->count > 0 || $offset === 0)) {
+            return $offset + $this->count;
+        }
+
+        if (!is_array($this->_countParts)) {
+            return $this->count;
+        }
+
+        // Same table, joins and conditions as the page query, with the select list
+        // swapped for COUNT(*) and no ORDER BY / LIMIT.
+        list($query, $params) = $this->_countParts;
+        $lastQuery = $this->_lastQuery;
+        $traceStart = $this->traceStartQ;
+
+        $this->_query = 'SELECT COUNT(*) FROM ' . $this->_tableName . substr($query, strlen($head));
+        $this->_bindParams = $params;
+
+        $stmt = $this->_prepareQuery();
+        if (count($this->_bindParams) > 1) {
+            call_user_func_array(array($stmt, 'bind_param'), $this->refValues($this->_bindParams));
+        }
+
+        $total = 0;
+        if ($this->_executeStatement($stmt)) {
+            $stmt->bind_result($total);
+            $stmt->fetch();
+        }
+        $this->_closeStatement($stmt);
+
+        // getLastQuery() and the trace keep describing the page query.
+        $this->_lastQuery = $lastQuery;
+        $this->traceStartQ = $traceStart;
+
+        return (int) $total;
+    }
+
+    /**
+     * Run a SELECT and hand the rows back one at a time instead of as one array.
+     *
+     * get() builds every row into a PHP array before returning, which for a few hundred
+     * thousand rows means hundreds of megabytes. cursor() returns a generator, so only
+     * the row being looked at exists as a PHP value:
+     *
+     *     foreach ($db->where('active', 1)->cursor('users') as $user) { ... }
+     *
+     * The query runs when cursor() is called, not on the first iteration, and where(),
+     * orderBy(), join() and the return type builders apply as they do for get().
+     * map() and withTotalCount() are not supported.
+     *
+     * @param string       $tableName The name of the database table to work with.
+     * @param int|array    $numRows   Array to define SQL limit in format Array ($offset, $count)
+     *                                or only $count
+     * @param string|array $columns   Desired columns
+     * @param bool         $buffered  true (default): the result is downloaded into the
+     *                                client library's compact buffer first, so other
+     *                                queries can run on this connection inside the loop,
+     *                                and $count holds the number of rows. false: rows are
+     *                                read from the server as the loop asks for them, which
+     *                                uses the least memory, but no other query can run on
+     *                                this connection until the loop has finished.
+     *
+     * @return Generator
+     * @throws Exception
+     */
+    public function cursor($tableName, $numRows = null, $columns = '*', $buffered = true)
+    {
+        if ($this->isSubQuery) {
+            throw new Exception('cursor() cannot be used on a subquery object');
+        }
+
+        if (empty($columns)) {
+            $columns = '*';
+        }
+
+        $column = is_array($columns) ? implode(', ', $columns) : $columns;
+
+        if (strpos($tableName, '.') === false) {
+            $this->_tableName = self::$prefix . $tableName;
+        } else {
+            $this->_tableName = $tableName;
+        }
+
+        $this->_withTotalCount = false;
+        $this->_query = 'SELECT ' . implode(' ', $this->_queryOptions) . ' ' .
+            $column . " FROM " . $this->_tableName;
+
+        // The statement stays open for as long as the caller iterates, so it must not be
+        // a shared, cached one.
+        $this->_bypassStatementCache = true;
+        $stmt = $this->_buildQuery($numRows);
+
+        $executed = $this->_executeStatement($stmt);
+
+        $returnType = $this->returnType;
+        $nestJoin = $this->_nestJoin;
+        $mainTable = $this->_tableName;
+
+        $this->count = 0;
+        $this->totalCount = 0;
+
+        if ($executed && $buffered) {
+            $stmt->store_result();
+            $this->count = (int) $stmt->num_rows;
+        }
+
+        // The builder is free for other queries from here on, including inside the loop.
+        $this->reset();
+
+        if (!$executed) {
+            $this->_closeStatement($stmt);
+            $stmt = null;
+        }
+
+        return $this->_iterateStatement($stmt, $returnType, $nestJoin, $mainTable, (bool) $buffered);
+    }
+
+    /**
+     * Generator behind cursor().
+     *
+     * @param mysqli_stmt|null $stmt       An executed statement, or null for no rows.
+     * @param string           $returnType 'array', 'object' or 'json'
+     * @param bool             $nestJoin   Nest joined tables' columns by table name.
+     * @param string           $mainTable  Table whose columns stay at the top level.
+     * @param bool             $buffered   Whether store_result() was called.
+     *
+     * @return Generator
+     */
+    private function _iterateStatement($stmt, $returnType, $nestJoin, $mainTable, $buffered)
+    {
+        if ($stmt === null) {
+            return;
+        }
+
+        try {
+            $meta = $stmt->result_metadata();
+            if (!$meta) {
+                return;
+            }
+
+            $row = array();
+            $parameters = array();
+            while ($field = $meta->fetch_field()) {
+                if ($nestJoin && $field->table != $mainTable) {
+                    $table = substr($field->table, strlen((string) self::$prefix));
+                    $row[$table][$field->name] = null;
+                    $parameters[] = &$row[$table][$field->name];
+                } else {
+                    $row[$field->name] = null;
+                    $parameters[] = &$row[$field->name];
+                }
+            }
+
+            call_user_func_array(array($stmt, 'bind_result'), $parameters);
+
+            while ($stmt->fetch()) {
+                // $row is a set of references that the next fetch() overwrites, so each
+                // row is copied out before it is handed over.
+                $result = array();
+                foreach ($row as $key => $val) {
+                    if (is_array($val)) {
+                        foreach ($val as $k => $v) {
+                            $result[$key][$k] = $v;
+                        }
+                    } else {
+                        $result[$key] = $val;
+                    }
+                }
+
+                if ($returnType == 'object') {
+                    foreach ($result as $key => $val) {
+                        if (is_array($val)) {
+                            $result[$key] = (object) $val;
+                        }
+                    }
+                    yield (object) $result;
+                } elseif ($returnType == 'json') {
+                    yield json_encode($result);
+                } else {
+                    yield $result;
+                }
+            }
+        } finally {
+            // Also reached when the caller leaves the loop early.
+            if ($buffered) {
+                $this->_muteMysqliError(static function () use ($stmt) {
+                    return $stmt->free_result();
+                });
+            }
+            $this->_muteMysqliError(static function () use ($stmt) {
+                return $stmt->close();
+            });
+        }
     }
 
     /**
@@ -1204,6 +1505,147 @@ class MysqliDb
         }
 
         return $ids;
+    }
+
+    /**
+     * Insert many rows with as few statements as possible.
+     *
+     * insertMulti() sends one INSERT per row so that it can return every new id.
+     * insertBulk() packs the rows into multi-row statements,
+     * INSERT INTO t (a, b) VALUES (?, ?), (?, ?), ..., which is many times faster for
+     * imports, especially when the database is on another machine. It returns the
+     * number of rows inserted instead of their ids.
+     *
+     * Every row must have the same columns as the first one. Values follow the rules of
+     * insert(): they are bound, and $db->func() / $db->now() expressions are allowed.
+     * Query options such as IGNORE apply to every statement. onDuplicate() is not
+     * supported here. When the rows need more than one statement they are wrapped in a
+     * transaction, unless one is already open, so a failure leaves nothing behind.
+     *
+     * getLastQuery() shows the last statement with its ? placeholders rather than with
+     * the values filled in, and getInsertId() gives the id of that statement's first row.
+     *
+     * @param string     $tableName The name of the table.
+     * @param array      $rows      List of rows: column => value arrays, or plain lists
+     *                              when $dataKeys names the columns.
+     * @param array|null $dataKeys  Column names, when the rows are plain lists.
+     * @param int        $chunkSize Most rows to put in one statement. The limit of 65,535
+     *                              placeholders per statement is respected regardless.
+     *
+     * @return int|bool Number of rows inserted, or false when a statement failed.
+     * @throws Exception
+     */
+    public function insertBulk($tableName, array $rows, ?array $dataKeys = null, $chunkSize = 500)
+    {
+        if ($this->isSubQuery) {
+            return;
+        }
+
+        if (!empty($this->_updateColumns)) {
+            throw $this->_abortBuild(new Exception('insertBulk() does not support onDuplicate(). Use insert() or insertMulti() for that.'));
+        }
+
+        $chunkSize = (int) $chunkSize;
+        if ($chunkSize < 1) {
+            throw $this->_abortBuild(new Exception('insertBulk(): the chunk size must be at least 1'));
+        }
+
+        $this->_clearStatementError();
+
+        if (count($rows) === 0) {
+            $this->reset();
+            $this->count = 0;
+            return 0;
+        }
+
+        $first = reset($rows);
+        $columns = $dataKeys !== null ? array_values($dataKeys) : (is_array($first) ? array_keys($first) : array());
+        $columnCount = count($columns);
+
+        if ($columnCount === 0) {
+            throw $this->_abortBuild(new Exception('insertBulk(): no columns given'));
+        }
+
+        $options = $this->_queryOptions;
+        $perStatement = max(1, min($chunkSize, intdiv(65535, $columnCount)));
+        $chunks = array_chunk($rows, $perStatement, true);
+        $head = 'INSERT ' . implode(' ', $options) . ' INTO ' . self::$prefix . $tableName
+            . ' (' . implode(', ', array_map(array($this, '_quoteIdentifier'), $columns)) . ') VALUES ';
+
+        // One statement is atomic on its own; several need a transaction to be.
+        $ownTransaction = count($chunks) > 1 && !$this->_transaction_in_progress;
+        if ($ownTransaction) {
+            $this->startTransaction();
+        }
+
+        $inserted = 0;
+
+        try {
+            foreach ($chunks as $chunk) {
+                $this->_query = $head;
+                $this->_bindParams = array('');
+
+                foreach ($chunk as $rowIndex => $row) {
+                    if (!is_array($row) || count($row) !== $columnCount) {
+                        throw new Exception(sprintf(
+                            'insertBulk: row %s has %d value(s) but %d column(s) are expected',
+                            (string) $rowIndex,
+                            is_array($row) ? count($row) : 0,
+                            $columnCount
+                        ));
+                    }
+
+                    if ($dataKeys !== null) {
+                        $row = array_combine($columns, array_values($row));
+                    }
+
+                    $this->_query .= '(';
+                    $this->_buildDataPairs($row, $columns, true);
+                    $this->_query .= '), ';
+                }
+
+                $this->_query = substr($this->_query, 0, -2);
+                $this->_lastQuery = $this->_query;
+
+                // Each of these statements is different, so none of them is worth caching.
+                $this->_bypassStatementCache = true;
+                $stmt = $this->_prepareQuery();
+                $this->_bypassStatementCache = false;
+
+                if (count($this->_bindParams) > 1) {
+                    call_user_func_array(array($stmt, 'bind_param'), $this->refValues($this->_bindParams));
+                }
+
+                $status = $this->_executeStatement($stmt);
+                $affected = $stmt->affected_rows;
+                $this->_closeStatement($stmt);
+
+                if (!$status) {
+                    if ($ownTransaction) {
+                        $this->rollback();
+                    }
+                    $this->reset();
+                    $this->count = 0;
+                    return false;
+                }
+
+                $inserted += max(0, (int) $affected);
+            }
+        } catch (Exception $e) {
+            if ($ownTransaction && $this->_transaction_in_progress) {
+                $this->rollback();
+            }
+            throw $this->_abortBuild($e);
+        }
+
+        if ($ownTransaction) {
+            $this->commit();
+        }
+
+        $this->reset();
+        $this->count = $inserted;
+
+        return $inserted;
     }
 
     /**
@@ -2115,6 +2557,9 @@ class MysqliDb
             $this->_buildJoin();
             $this->_buildInsertQuery($tableData);
             $this->_buildCondition('WHERE', $this->_where);
+            if ($this->_withTotalCount) {
+                $this->_countParts = array($this->_query, $this->_bindParams);
+            }
             $this->_buildGroupBy();
             $this->_buildCondition('HAVING', $this->_having);
             $this->_buildOrderBy();
@@ -2263,7 +2708,7 @@ class MysqliDb
             $stmt->free_result();
         }
 
-        $stmt->close();
+        $this->_closeStatement($stmt);
 
         // stored procedures sometimes can return more then 1 resultset
         if ($this->mysqli()->more_results()) {
@@ -2513,6 +2958,23 @@ class MysqliDb
     {
         $mysqli = $this->mysqli();
         $query = $this->_query;
+        $connection = $this->defConnectionName;
+
+        $cacheable = $this->statementCacheSize > 0
+            && !$this->_bypassStatementCache
+            && is_string($query)
+            && preg_match('/^\s*(?:SELECT|INSERT|UPDATE|DELETE|REPLACE)\b/i', $query);
+
+        if ($cacheable && isset($this->_statementCache[$connection][$query])) {
+            // Seen before: reuse the open statement and move it to the "recently used" end.
+            $stmt = $this->_statementCache[$connection][$query];
+            unset($this->_statementCache[$connection][$query]);
+            $this->_statementCache[$connection][$query] = $stmt;
+
+            if ($this->traceEnabled)
+                $this->traceStartQ = microtime(true);
+            return $stmt;
+        }
 
         // Normalise the PHP 8.1+ exception mode into a false return so the reconnect
         // handling below stays reachable and the failure is reported with the query text.
@@ -2521,6 +2983,9 @@ class MysqliDb
         });
 
         if ($stmt !== false) {
+            if ($cacheable) {
+                $this->_rememberStatement($connection, $query, $stmt);
+            }
             if ($this->traceEnabled)
                 $this->traceStartQ = microtime(true);
             return $stmt;
@@ -2562,15 +3027,54 @@ class MysqliDb
      * Works both when mysqli reports errors by returning false and when it throws
      * mysqli_sql_exception (the default since PHP 8.1).
      *
-     * @param mysqli_stmt $stmt
+     * @param mysqli_stmt $stmt Passed by reference: a cached statement that turns out
+     *                          to belong to a dead connection is replaced by a fresh one.
      *
      * @return bool True when the statement executed successfully.
+     * @throws Exception
      */
-    protected function _executeStatement($stmt)
+    protected function _executeStatement(&$stmt)
     {
         $status = $this->_muteMysqliError(static function () use ($stmt) {
             return $stmt->execute();
         });
+
+        // A statement taken from the cache never went through prepare(), which is where
+        // a dead connection is normally noticed and replaced. Do the same here.
+        if (!$status && !empty($this->_statementCache) && $this->_isCachedStatement($stmt)) {
+            $errno = (int) $stmt->errno;
+            if ($errno === 0 && $this->_lastMysqliException instanceof mysqli_sql_exception) {
+                $errno = (int) $this->_lastMysqliException->getCode();
+            }
+
+            if ($errno === 2006) {
+                $connection = $this->defConnectionName;
+                $this->_forgetStatements($connection);
+
+                if ($this->_transaction_in_progress || $this->_tablesLocked) {
+                    $this->_connectionLostMidSession();
+                    $this->reset();
+                    throw new Exception(
+                        'MySQL server has gone away while a transaction or table lock was open. '
+                            . 'The server has rolled the transaction back and released the locks; nothing was committed.',
+                        2006
+                    );
+                }
+
+                if ($this->autoReconnect === true) {
+                    $this->connect($connection);
+                    $stmt = $this->_prepareQuery();
+                    if (count($this->_bindParams) > 1) {
+                        call_user_func_array(array($stmt, 'bind_param'), $this->refValues($this->_bindParams));
+                    }
+
+                    $retry = $stmt;
+                    $status = $this->_muteMysqliError(static function () use ($retry) {
+                        return $retry->execute();
+                    });
+                }
+            }
+        }
 
         $this->_stmtError = $status ? $stmt->error : $this->_describeMysqliError($stmt->error);
         $this->_stmtErrno = $stmt->errno;
@@ -2593,7 +3097,9 @@ class MysqliDb
     }
 
     /**
-     * Close a statement, ignoring any error raised while doing so.
+     * Release a statement once its results have been read, ignoring any error raised
+     * while doing so. A statement held in the statement cache is kept open and only has
+     * its result set freed; any other statement is closed.
      *
      * @param mysqli_stmt $stmt
      *
@@ -2605,9 +3111,83 @@ class MysqliDb
             return;
         }
 
+        if (!empty($this->_statementCache) && $this->_isCachedStatement($stmt)) {
+            $this->_muteMysqliError(static function () use ($stmt) {
+                return $stmt->free_result();
+            });
+            return;
+        }
+
         $this->_muteMysqliError(static function () use ($stmt) {
             return $stmt->close();
         });
+    }
+
+    /**
+     * Whether a statement is one of those held in the statement cache.
+     *
+     * @param mixed $stmt
+     *
+     * @return bool
+     */
+    protected function _isCachedStatement($stmt)
+    {
+        foreach ($this->_statementCache as $statements) {
+            if (in_array($stmt, $statements, true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Put a freshly prepared statement in the cache, closing the least recently used
+     * one when the cache is full.
+     *
+     * @param string      $connection
+     * @param string      $query
+     * @param mysqli_stmt $stmt
+     *
+     * @return void
+     */
+    protected function _rememberStatement($connection, $query, $stmt)
+    {
+        if (!isset($this->_statementCache[$connection])) {
+            $this->_statementCache[$connection] = array();
+        }
+
+        while (count($this->_statementCache[$connection]) >= (int) $this->statementCacheSize) {
+            $oldest = array_shift($this->_statementCache[$connection]);
+            $this->_muteMysqliError(static function () use ($oldest) {
+                return $oldest->close();
+            });
+        }
+
+        $this->_statementCache[$connection][$query] = $stmt;
+    }
+
+    /**
+     * Close and drop every cached statement of a connection.
+     *
+     * @param string $connection
+     *
+     * @return void
+     */
+    protected function _forgetStatements($connection)
+    {
+        if (empty($this->_statementCache[$connection])) {
+            unset($this->_statementCache[$connection]);
+            return;
+        }
+
+        foreach ($this->_statementCache[$connection] as $stmt) {
+            $this->_muteMysqliError(static function () use ($stmt) {
+                return $stmt->close();
+            });
+        }
+
+        unset($this->_statementCache[$connection]);
     }
 
     /**
@@ -2865,7 +3445,15 @@ class MysqliDb
     }
 
     /**
-     * Method returns a copy of a mysqlidb subquery object
+     * Method returns a copy of the object, with the query that is being built on it.
+     *
+     * The copy uses the same database connection as the original. It used to open a
+     * second connection on its first query, which cost a full connect and login every
+     * time and meant that a copy made inside a transaction could not see that
+     * transaction's uncommitted rows. Because the connection is shared, so are its
+     * transaction and table locks: commit or roll back through the object that started
+     * the transaction, and remember that disconnect() on either object closes the
+     * connection for both.
      *
      * @return MysqliDb new mysqlidb object
      */
@@ -2882,7 +3470,8 @@ class MysqliDb
             $this->_serializeCredentials = false;
         }
 
-        $copy->_mysqli = array();
+        $copy->_mysqli = $this->_mysqli;
+        $copy->_shutdownHandlerRegistered = false;
 
         return $copy;
     }
@@ -2901,6 +3490,7 @@ class MysqliDb
     {
         $data = get_object_vars($this);
         $data['_mysqli'] = array();
+        $data['_statementCache'] = array();
         $data['_lastMysqliException'] = null;
 
         if (!$this->_serializeCredentials) {
@@ -3410,6 +4000,7 @@ class MysqliDb
     {
         $this->_transaction_in_progress = false;
         $this->_tablesLocked = false;
+        $this->_forgetStatements($this->defConnectionName);
         unset($this->_mysqli[$this->defConnectionName]);
     }
 

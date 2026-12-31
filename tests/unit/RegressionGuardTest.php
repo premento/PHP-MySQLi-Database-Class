@@ -195,9 +195,13 @@ class RegressionGuardTest extends BuilderTestCase
         $this->assertSqlContains('SELECT DISTINCT * FROM users', $this->db->lastPrepared());
     }
 
-    public function testWithTotalCountAddsSqlCalcFoundRows()
+    /**
+     * SQL_CALC_FOUND_ROWS is no longer added to a plain query (see PerformanceTest for
+     * what withTotalCount() does instead), but asking for it by name still works.
+     */
+    public function testSqlCalcFoundRowsCanStillBeRequestedExplicitly()
     {
-        $this->db->withTotalCount()->get('users');
+        $this->db->setQueryOption('SQL_CALC_FOUND_ROWS')->get('users', 10);
 
         $this->assertSqlContains('SELECT SQL_CALC_FOUND_ROWS * FROM users', $this->db->lastPrepared());
     }
